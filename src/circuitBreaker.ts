@@ -99,7 +99,15 @@ export class CircuitBreaker {
     try {
       result = await fn();
     } catch (error) {
-      if (this.#isFailure(error)) this.#settle(false, ticket);
+      let counts: boolean;
+      try {
+        counts = this.#isFailure(error);
+      } catch (filterError) {
+        // A broken filter must not hold the HALF_OPEN trial forever.
+        this.#release(ticket);
+        throw filterError;
+      }
+      if (counts) this.#settle(false, ticket);
       else this.#release(ticket);
       throw error;
     }

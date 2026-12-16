@@ -80,9 +80,11 @@ export class JsonFileAuditLog {
     await mkdir(dirname(this.#path), { recursive: true, mode: 0o700 });
     // Unique per write, so two logs on the same file can never share a temp file.
     const tmp = `${this.#path}.${randomUUID()}.tmp`;
+    let ownsTmp = false;
     try {
       // 'wx': fail rather than reuse an existing file at that path.
       const file = await open(tmp, 'wx', 0o600);
+      ownsTmp = true;
       try {
         await file.writeFile(`${JSON.stringify(updated, null, 2)}\n`);
         await file.sync();
@@ -90,14 +92,19 @@ export class JsonFileAuditLog {
         await file.close();
       }
       await rename(tmp, this.#path);
-      await fsyncDir(dirname(this.#path));
     } catch (error) {
-      // Don't leave a stray copy of the whole audit log behind. The original error wins.
-      await rm(tmp, { force: true }).catch(() => {});
+      // Don't leave a stray copy of the whole audit log behind, but only
+      // delete a temp file this write created. The original error wins.
+      if (ownsTmp) await rm(tmp, { force: true }).catch(() => {});
       throw error;
     }
-    // Only commit to memory once the file is safely on disk.
+    // The file now holds the record. Memory must match it before anything
+    // else can fail, or the next append would write from a stale copy and
+    // silently drop this record.
     this.#records = updated;
+    // Make the rename durable. If this fails the append still rejects (the
+    // record may not survive a power loss), but nothing is lost in memory.
+    await fsyncDir(dirname(this.#path));
   }
 
   async #load(): Promise<AuditRecord[]> {
@@ -117,15 +124,18 @@ export class JsonFileAuditLog {
   }
 }
 
-/** Makes a rename durable. Some platforms cannot fsync a directory; that is not an error there. */
+/** Codes that mean "this platform or filesystem cannot fsync a directory", not "the disk failed". */
+const DIR_FSYNC_UNSUPPORTED = new Set(['EINVAL', 'EISDIR', 'EPERM', 'ENOTSUP', 'EOPNOTSUPP']);
+
+/** Makes a rename durable. Where directories cannot be opened or fsynced (Windows, some network filesystems), that is not an error. */
 async function fsyncDir(dir: string): Promise<void> {
-  const handle = await open(dir, 'r');
+  let handle;
   try {
+    handle = await open(dir, 'r');
     await handle.sync();
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code !== 'EINVAL' && code !== 'EISDIR' && code !== 'EPERM') throw error;
+    if (!DIR_FSYNC_UNSUPPORTED.has((error as NodeJS.ErrnoException).code ?? '')) throw error;
   } finally {
-    await handle.close();
+    await handle?.close();
   }
 }

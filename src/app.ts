@@ -29,10 +29,13 @@ export function createApp(deps: AppDeps) {
     // An opaque id. The narrow charset rules out log injection and emails;
     // the sanitize check rules out an SSN or card number used as an id.
     // userId is stored and logged in plaintext, so it must not be PII.
-    userId: z
-      .string()
-      .regex(/^[A-Za-z0-9_.:-]{1,128}$/, 'userId must be 1-128 characters: letters, digits, _ . : -')
-      .refine((id) => sanitize(id).sanitized === id, 'userId must not contain PII'),
+    userId: z.string().superRefine((id, ctx) => {
+      if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(id)) {
+        ctx.addIssue({ code: 'custom', message: 'userId must be 1-128 characters: letters, digits, _ . : -' });
+      } else if (sanitize(id).sanitized !== id) {
+        ctx.addIssue({ code: 'custom', message: 'userId must not contain PII' });
+      }
+    }),
     message: z
       .string()
       .min(1, 'message must not be empty')
@@ -44,7 +47,8 @@ export function createApp(deps: AppDeps) {
       // turn one character into 18 ("\uFDFA"), and a message of only
       // invisible characters normalizes to nothing.
       .superRefine((m, ctx) => {
-        if (m.length === 0) return; // already reported as empty
+        // Already reported by min/max; one error per problem.
+        if (m.length === 0 || m.length > maxMessageLength) return;
         const normalized = normalizeForMatching(m);
         if (normalized.trim().length === 0) {
           ctx.addIssue({ code: 'custom', message: 'message must contain visible text' });

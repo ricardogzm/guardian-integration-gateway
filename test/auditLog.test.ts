@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
@@ -48,13 +48,34 @@ describe('JsonFileAuditLog', () => {
     assert.deepEqual(parsed.map((r) => r.id), ['first', 'second']);
   });
 
-  test('a failed write leaves no temp file behind', async () => {
+  test('a failed rename leaves no temp file behind', async () => {
     const sub = join(dir, 'failing');
     const path = join(sub, 'log.json');
-    await mkdir(path, { recursive: true }); // a directory where the file should be: rename fails
     const log = new JsonFileAuditLog(path);
-    await assert.rejects(log.append(record('x')));
+    await log.readAll(); // load (empty) now, so the append below skips reading the file
+    // A non-empty directory where the log should be: the temp file is
+    // written, then the rename over the directory fails.
+    await mkdir(join(path, 'blocker'), { recursive: true });
+    await assert.rejects(log.append(record('x')), { syscall: 'rename' });
     assert.deepEqual(await readdir(sub), ['log.json']);
+  });
+
+  test('a failure after the rename does not lose the record later', async () => {
+    const sub = join(dir, 'fsync-fails');
+    const path = join(sub, 'log.json');
+    const log = new JsonFileAuditLog(path);
+    await log.append(record('A'));
+    // Write + search but no read permission: the temp file and rename work,
+    // opening the directory to fsync it fails with EACCES.
+    await chmod(sub, 0o300);
+    try {
+      await assert.rejects(log.append(record('B')), { code: 'EACCES' });
+    } finally {
+      await chmod(sub, 0o700);
+    }
+    await log.append(record('C'));
+    const parsed: AuditRecord[] = JSON.parse(await readFile(path, 'utf8'));
+    assert.deepEqual(parsed.map((r) => r.id), ['A', 'B', 'C']);
   });
 
   test('refuses to overwrite a corrupt file', async () => {

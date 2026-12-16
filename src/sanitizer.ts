@@ -6,14 +6,16 @@
  * Design rules:
  * - Fail closed. A false positive costs a little context; a false negative
  *   sends PII to a third party. When in doubt, redact.
- * - Normalize before matching (see `normalizeForMatching`), so Unicode
- *   look-alikes, other scripts' digits and invisible characters cannot split
- *   or disguise PII.
+ * - Normalize before matching (see `normalizeForMatching`), so other
+ *   scripts' digits, circled and dingbat digits, invisible characters and
+ *   combining marks cannot split or disguise PII.
  * - Numbers are judged as whole runs, never cut mid-way. A "run" is digits
  *   joined by short separators (spaces, punctuation, symbols). Cutting a run
  *   at an arbitrary length is how a card regex ends up eating the start of
  *   the next number and leaving the rest of it visible.
- * - Emails go first (they can contain digits), then numbers.
+ * - Emails and numbers are found on the same text, then redacted together.
+ *   Where an email and a number overlap ("4111 1111 1111 1111.john@x.com"),
+ *   the union is redacted, so neither pass can strand part of the other.
  * - No ReDoS: every repetition is either bounded or anchored with a
  *   lookbehind so each run is scanned from its start only once.
  */
@@ -36,8 +38,28 @@ export interface SanitizeResult {
 const INVISIBLE = /[\p{Cf}\p{Default_Ignorable_Code_Point}\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]/gu;
 // Decimal digits from any script other than ASCII: Arabic-Indic "٤", Devanagari "४", ...
 const NON_ASCII_DIGIT = /[^\P{Nd}0-9]/gu;
-// Combining marks stuck to a digit: keycaps "4⃣", underlines "4̲".
-const MARKS_AFTER_DIGIT = /(?<=[0-9])\p{M}+/gu;
+// Combining marks on digits and separators: keycaps "4⃣", and "underline
+// text" generators that put U+0332 after every character, spaces included.
+// Marks on letters stay ("josé", "राम").
+const MARKS_ON_NUMBERS = /(?<=[0-9\s\p{P}\p{S}])\p{M}+/gu;
+// Digit look-alikes that NFKC leaves alone and that are not \p{Nd}:
+// dingbat / negative / double circled digits, ideographic zero, Hangzhou numerals.
+const DIGIT_LOOKALIKES: ReadonlyMap<string, string> = new Map([
+  ...rangeMap(0x2776, 0x277f, 1), // ❶-❿
+  ...rangeMap(0x2780, 0x2789, 1), // ➀-➉
+  ...rangeMap(0x278a, 0x2793, 1), // ➊-➓
+  ...rangeMap(0x24f5, 0x24fe, 1), // ⓵-⓾
+  ...rangeMap(0x24eb, 0x24f4, 11), // ⓫-⓴
+  ...rangeMap(0x3021, 0x3029, 1), // 〡-〩
+  ...[0x24ff, 0x1f10b, 0x1f10c, 0x3007].map((cp) => [String.fromCodePoint(cp), '0'] as const),
+]);
+const DIGIT_LOOKALIKE = new RegExp(`[${[...DIGIT_LOOKALIKES.keys()].join('')}]`, 'gu');
+
+function rangeMap(from: number, to: number, firstValue: number): [string, string][] {
+  const out: [string, string][] = [];
+  for (let cp = from; cp <= to; cp++) out.push([String.fromCodePoint(cp), String(firstValue + cp - from)]);
+  return out;
+}
 // Ideographic full stops, which IDNA treats as dots in domain names.
 const IDEOGRAPHIC_DOT = /[。．｡]/gu;
 
@@ -63,8 +85,9 @@ function toAsciiDigit(ch: string): string {
  *   1. NFKC: full-width "１２３" -> "123", NBSP -> space, math digits -> ASCII.
  *   2. Drop invisible characters.
  *   3. Every script's digits -> ASCII digits.
- *   4. Drop combining marks attached to digits.
- *   5. Ideographic full stops -> ".".
+ *   4. Circled and dingbat digits ("❹", "➊") -> ASCII digits.
+ *   5. Drop combining marks on digits and separators.
+ *   6. Ideographic full stops -> ".".
  * Side effect: emoji built with zero-width joiners or variation selectors
  * reach the AI as their separate parts.
  */
@@ -73,7 +96,8 @@ export function normalizeForMatching(input: string): string {
     .normalize('NFKC')
     .replace(INVISIBLE, '')
     .replace(NON_ASCII_DIGIT, toAsciiDigit)
-    .replace(MARKS_AFTER_DIGIT, '')
+    .replace(DIGIT_LOOKALIKE, (ch) => DIGIT_LOOKALIKES.get(ch) ?? ch)
+    .replace(MARKS_ON_NUMBERS, '')
     .replace(IDEOGRAPHIC_DOT, '.');
 }
 
@@ -85,11 +109,14 @@ export function normalizeForMatching(input: string): string {
 // letter, mark or digit (internationalized addresses: "josé@", "राम@").
 const LOCAL = String.raw`[\p{L}\p{M}\p{N}!#$%&'*+/=?^_\x60{|}~.\-]`;
 const LABEL = String.raw`[\p{L}\p{M}\p{N}\-]+`;
+// Quoted local part: "john doe"@, with backslash escapes ("john\"doe"@).
+// Bounded so a message full of escaped quotes stays linear.
+const QUOTED_LOCAL = String.raw`"(?:\\.|[^"\\\n]){1,256}"`;
 // The lookbehind pins the match to the start of the local part, so a long
 // local part is redacted whole (not just its last 64 chars) and each run of
 // local-part characters is scanned once (linear time).
 const EMAIL = new RegExp(
-  String.raw`(?:(?<!${LOCAL})${LOCAL}+|"[^"\n]{1,64}")@(?:${LABEL}\.)+(?:[xX][nN]--[A-Za-z0-9\-]+|[\p{L}\p{M}]{2,})`,
+  String.raw`(?:(?<!${LOCAL})${LOCAL}+|${QUOTED_LOCAL})@(?:${LABEL}\.)+(?:[xX][nN]--[A-Za-z0-9\-]+|[\p{L}\p{M}]{2,})`,
   'gu',
 );
 
@@ -97,9 +124,11 @@ const EMAIL = new RegExp(
 // Numbers
 // ---------------------------------------------------------------------------
 
-// Between two digits: 1-3 characters of whitespace (including line breaks),
-// punctuation or symbols. Covers "-", "–", "_", ":", "·", "•", "/", "⠀", "  ", " - ".
-const SEP = String.raw`[\s\p{P}\p{S}]{1,3}`;
+// Between two digits: any amount of whitespace (line breaks and indentation
+// included), punctuation, symbols, or private-use/unassigned characters.
+// Covers "-", "–", "_", ":", "·", "•", "/", "⠀", " -- ", "\r\n\r\n", "\n    ", "\n> ".
+// Unbounded is still linear: a separator never contains a digit.
+const SEP = String.raw`[\s\p{P}\p{S}\p{Co}\p{Cn}]+`;
 // A whole number run. Separators never contain digits, so there is exactly
 // one way to match a run: linear time.
 const DIGIT_RUN = new RegExp(String.raw`(?<![0-9])[0-9](?:(?:${SEP})?[0-9])*`, 'gu');
@@ -112,26 +141,66 @@ const SSN_IN_RUN = new RegExp(
 const CARD_MIN_DIGITS = 13;
 const SSN_DIGITS = 9;
 
-export function sanitize(input: string): SanitizeResult {
-  const redactions: Record<PiiType, number> = { EMAIL: 0, CREDIT_CARD: 0, SSN: 0 };
-  const redact = (type: PiiType) => {
-    redactions[type] += 1;
-    return `<REDACTED: ${type}>`;
-  };
+interface Span {
+  start: number;
+  end: number;
+  type: PiiType;
+}
 
-  let sanitized = normalizeForMatching(input).replace(EMAIL, () => redact('EMAIL'));
+function* matchSpans(text: string, pattern: RegExp, offset = 0): Generator<[number, number, string]> {
+  for (const m of text.matchAll(pattern)) yield [offset + m.index, offset + m.index + m[0].length, m[0]];
+}
 
-  sanitized = sanitized.replace(DIGIT_RUN, (run) => {
-    let digits = 0;
-    for (const ch of run) if (ch >= '0' && ch <= '9') digits += 1;
+function countDigits(run: string): number {
+  let digits = 0;
+  for (const ch of run) if (ch >= '0' && ch <= '9') digits += 1;
+  return digits;
+}
+
+/** Every number span that is PII, judged on the whole run. */
+function* numberSpans(text: string): Generator<Span> {
+  for (const [start, end, run] of matchSpans(text, DIGIT_RUN)) {
+    const digits = countDigits(run);
     // 13+ digits: card-length. Redact the whole run, whatever its layout,
     // even if it is really two numbers side by side. Nothing leaks.
-    if (digits >= CARD_MIN_DIGITS) return redact('CREDIT_CARD');
+    if (digits >= CARD_MIN_DIGITS) yield { start, end, type: 'CREDIT_CARD' };
     // Exactly 9 digits, however grouped: an SSN per the spec.
-    if (digits === SSN_DIGITS) return redact('SSN');
+    else if (digits === SSN_DIGITS) yield { start, end, type: 'SSN' };
     // Shorter or 10-12 digits: an SSN may still sit inside ("1 123-45-6789").
-    return run.replace(SSN_IN_RUN, () => redact('SSN'));
-  });
+    else for (const [s, e] of matchSpans(run, SSN_IN_RUN, start)) yield { start: s, end: e, type: 'SSN' };
+  }
+}
 
-  return { sanitized, redactions };
+export function sanitize(input: string): SanitizeResult {
+  const redactions: Record<PiiType, number> = { EMAIL: 0, CREDIT_CARD: 0, SSN: 0 };
+  const text = normalizeForMatching(input);
+
+  const emails: Span[] = [...matchSpans(text, EMAIL)].map(([start, end]) => ({ start, end, type: 'EMAIL' }));
+  // A number wholly inside an email ("123456789@x.com") is part of that email.
+  // A number that only overlaps one is kept, and the two merge below.
+  const numbers = [...numberSpans(text)].filter(
+    (n) => !emails.some((e) => e.start <= n.start && n.end <= e.end),
+  );
+  const spans = [...emails, ...numbers].sort((a, b) => a.start - b.start);
+
+  // Merge overlapping spans into groups, then replace each group with one
+  // placeholder per PII type it contains.
+  let out = '';
+  let cursor = 0;
+  for (let i = 0; i < spans.length; ) {
+    let end = spans[i]!.end;
+    const types: PiiType[] = [];
+    const groupStart = spans[i]!.start;
+    for (; i < spans.length && spans[i]!.start < end; i++) {
+      const span = spans[i]!;
+      end = Math.max(end, span.end);
+      redactions[span.type] += 1;
+      if (!types.includes(span.type)) types.push(span.type);
+    }
+    out += text.slice(cursor, groupStart) + types.map((t) => `<REDACTED: ${t}>`).join(' ');
+    cursor = end;
+  }
+  out += text.slice(cursor);
+
+  return { sanitized: out, redactions };
 }

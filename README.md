@@ -15,7 +15,7 @@ docker compose up -d --build
 
 Without Docker: `npm ci && AUDIT_ENCRYPTION_KEY=$(openssl rand -base64 32) npm start`.
 
-Run the tests: `npm test` (153 tests). Typecheck: `npm run typecheck`.
+Run the tests: `npm test` (179 tests). Typecheck: `npm run typecheck`.
 
 ## The endpoint
 
@@ -79,16 +79,18 @@ Replaces emails, credit cards and SSNs with `<REDACTED: EMAIL>`, `<REDACTED: CRE
   - NFKC folds full-width `１２３`, non-breaking spaces and math digits.
   - Every script's digits become ASCII, so Arabic-Indic `١٢٣`, Persian `۱۲۳`, Devanagari `१२३` and others are caught. These are what Arabic, Persian and Hindi keyboards type by default.
   - Invisible characters are stripped: zero-width spaces, soft hyphens, variation selectors, Hangul fillers, control characters.
-  - Combining marks stuck to digits are dropped (keycaps `4️⃣`, underlines).
+  - Circled and dingbat digits that NFKC leaves alone (`❹`, `➊`, Hangzhou `〡`) become ASCII digits.
+  - Combining marks on digits and separators are dropped: keycaps `4️⃣`, and "underline text" generators that mark every character, spaces included. Marks on letters stay (`josé`).
   - Ideographic full stops `。` become `.`.
-- **Numbers are judged as whole runs, never cut.** A run is digits joined by short separators: up to 3 characters of whitespace (including line breaks), punctuation or symbols. That covers `-`, `–`, `_`, `:`, `·`, `•`, `/` and spaced dashes like `4111 - 1111`. Then:
+- **Numbers are judged as whole runs, never cut.** A run is digits joined by any amount of whitespace (line breaks and indentation included), punctuation, symbols or private-use characters. That covers `-`, `–`, `_`, `:`, `·`, `•`, `/`, spaced dashes like `4111 -- 1111`, and a card wrapped onto an indented or quoted (`> `) line. Then:
   - **13 or more digits:** the whole run is redacted as `CREDIT_CARD`, Luhn-valid or not, whatever the layout. This is also true when it is really two numbers side by side (a card next to an SSN, a date next to a card). An earlier version cut runs at 19 digits and left the rest of the next number visible.
   - **Exactly 9 digits, however grouped:** `SSN` (the spec's "9 numeric digits").
   - **Otherwise:** an SSN inside the run is still found (`room 1 123-45-6789`).
-- **Emails:** every character RFC 5322 allows (`john!doe@`, `o'connor@`), quoted local parts (`"john doe"@`), Unicode letters and marks (`josé@`, `राम@`, `user@münchen.de`), any number of domain labels, punycode TLDs in any case.
+- **Emails:** every character RFC 5322 allows (`john!doe@`, `o'connor@`), quoted local parts with escapes (`"john \"jd\" doe"@`), Unicode letters and marks (`josé@`, `राम@`, `user@münchen.de`), any number of domain labels, punycode TLDs in any case.
+- **Emails and numbers are found on the same text, then redacted together.** Where they touch (`4111 1111 1111 1111.john@example.com`), the union is redacted, so an email can never take the last group of a card and leave the rest visible. A number wholly inside an email (`123456789@example.com`) counts as part of the email.
 - **Known false positives** (the price of failing closed): lists of small numbers that add up to 13+ digits (`10 20 30 40 50 60 70`), 9-digit amounts (`1,234,567.89`), and long ids. Phone numbers, dates, times, versions and IPs pass through.
 - **Side effect:** emoji built with zero-width joiners or variation selectors (👨‍👩‍👧) reach the AI as their separate parts.
-- **No ReDoS:** repetitions are bounded or pinned with a lookbehind, and a separator never contains a digit, so each run matches exactly one way. A test feeds 19 hostile 50,000-character strings and checks each runs in under 250 ms (actual: a few ms).
+- **No ReDoS:** repetitions are bounded or pinned with a lookbehind, and a separator never contains a digit, so each run matches exactly one way. A test feeds two dozen hostile strings of up to 50,000 characters and checks each runs in under 250 ms (actual: a few ms).
 - **Validation sees what the AI will see:** the length cap applies after normalization (NFKC can turn one character into 18), and a message of only invisible characters is rejected.
 - **Only the redacted text reaches the AI.** A test asserts this.
 
@@ -118,7 +120,7 @@ Each request appends a record to `data/audit-log.json`:
 - **Strict decoding:** `iv`, `tag` and `ciphertext` must be canonical base64. Junk appended in the file is an error, not silently skipped.
 - **Messages must be valid Unicode.** A lone UTF-16 surrogate would be silently replaced when encrypted, so the audit log would not hold what was sent. Such messages are rejected.
 - **`keyId`** is a SHA-256 fingerprint of the key, ready for key rotation. The key itself is never stored; it comes from `AUDIT_ENCRYPTION_KEY`. The service refuses to start unless the key is exactly 32 bytes of canonical base64 (`Buffer.from` silently ignores junk characters, so that is checked explicitly).
-- **Safe writes:** appends go through a promise queue (no lost records under concurrency; a test fires 100 at once). Each write goes to a uniquely named temp file, which is fsynced, renamed over the log, and then the directory is fsynced. Neither a process crash nor a power loss can leave half a file. A failed write removes its temp file. A corrupt file is never overwritten.
+- **Safe writes:** appends go through a promise queue (no lost records under concurrency; a test fires 100 at once). Each write goes to a uniquely named temp file, which is fsynced, renamed over the log, and then the directory is fsynced. Neither a process crash nor a power loss can leave half a file. A failed write removes its temp file. The in-memory copy is updated the moment the rename succeeds, so even if the final fsync fails, the next append cannot drop the record. A corrupt file is never overwritten.
 - **Fail closed:** if the audit write fails, the request fails with 500. There is never an answer without an audit record.
 - Every request is audited, including failures and circuit-open fallbacks. Requests rejected by validation are not.
 
@@ -169,7 +171,7 @@ CLOSED ──3 failures in a row──▶ OPEN ──15 s (CIRCUIT_RESET_TIMEOUT
 
 ## Known limits and next steps
 
-- **Pattern redaction has a ceiling.** It will not catch "john at example dot com", numbers spelled out in words ("four one one one..."), or digits broken up by letters. Next step: add an NER/ML detector (for example Microsoft Presidio) behind the same `sanitize()` interface, and keep the regexes as a fast first pass.
+- **Pattern redaction has a ceiling.** It will not catch "john at example dot com", numbers spelled out in words ("four one one one..."), digits broken up by letters, or digit-like symbols outside Unicode's digit categories that the fold table does not list. Next step: add an NER/ML detector (for example Microsoft Presidio) behind the same `sanitize()` interface, and keep the regexes as a fast first pass.
 - **The JSON file** rewrites the whole array on every append, and its write queue is per process. Fine for a mock. In production: an append-only store (Postgres, or a WORM log) with hash-chained records for tamper evidence.
 - **Redaction can make the prompt longer** than `MAX_MESSAGE_LENGTH`, since a placeholder is longer than a short email. The cap bounds the input, not the prompt.
 - **The circuit breaker is in memory**, so each replica has its own. Fine, and often what you want, but state resets on restart.

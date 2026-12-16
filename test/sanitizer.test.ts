@@ -146,6 +146,24 @@ describe('sanitize: mixed and evasive input', () => {
     ['email with quoted local part', '"john doe"@example.com', '<REDACTED: EMAIL>'],
     ['email with uppercase punycode TLD', 'user@example.XN--P1AI', '<REDACTED: EMAIL>'],
     ['email with 70-char local part', `${'a'.repeat(70)}@example.com`, '<REDACTED: EMAIL>'],
+    // Round 3: combining marks after separators ("underline text" generators mark every character).
+    ['card underlined throughout', [...'4111 1111 1111 1111'].map((c) => `${c}\u0332`).join(''), '<REDACTED: CREDIT_CARD>'],
+    ['SSN struck through throughout', [...'123-45-6789'].map((c) => `${c}\u0336`).join(''), '<REDACTED: SSN>'],
+    ['SSN with accents after dashes', '123-\u030145-\u03016789', '<REDACTED: SSN>'],
+    // Round 3: long separators.
+    ['card with 4 spaces', '4111    1111    1111    1111', '<REDACTED: CREDIT_CARD>'],
+    ['card with spaced double dashes', '4111 -- 1111 -- 1111 -- 1111', '<REDACTED: CREDIT_CARD>'],
+    ['card across a CRLF blank line', '4111 1111\r\n\r\n1111 1111', '<REDACTED: CREDIT_CARD>'],
+    ['card wrapped onto an indented line', '4111 1111\n    1111 1111', '<REDACTED: CREDIT_CARD>'],
+    ['card in a quoted reply', '4111 1111\r\n>  1111 1111', '<REDACTED: CREDIT_CARD>'],
+    ['SSN with private-use separators', '123\uE00045\uE0006789', '<REDACTED: SSN>'],
+    // Round 3: digit look-alikes outside \p{Nd} that NFKC leaves alone.
+    ['card in dingbat circled digits', '\u2779\u2776\u2776\u2776 \u2776\u2776\u2776\u2776 \u2776\u2776\u2776\u2776 \u2776\u2776\u2776\u2776', '<REDACTED: CREDIT_CARD>'],
+    ['SSN in sans-serif circled digits', '\u278A\u278B\u278C-\u278D\u278E-\u278F\u2790\u2791\u2792', '<REDACTED: SSN>'],
+    ['SSN in Hangzhou numerals', '\u3021\u3022\u3023-\u3024\u3025-\u3026\u3027\u3028\u3029', '<REDACTED: SSN>'],
+    // Round 3: quoted local parts.
+    ['email with escaped quote in quoted local', '"john\\"doe"@example.com', '<REDACTED: EMAIL>'],
+    ['email with 65-char quoted local', `"${'a'.repeat(65)}"@example.com`, '<REDACTED: EMAIL>'],
   ] as const) {
     test(`evasion: ${name}`, () => {
       assert.equal(redact(input), expected);
@@ -169,6 +187,24 @@ describe('sanitize: mixed and evasive input', () => {
     }
   });
 
+  describe('an email touching a number takes nothing from it', () => {
+    for (const [input, expected, counts] of [
+      ['4111 1111 1111 1111.john@example.com', '<REDACTED: CREDIT_CARD> <REDACTED: EMAIL>', { EMAIL: 1, CREDIT_CARD: 1, SSN: 0 }],
+      ['My card is 4111 1111 1111 1111/john@example.com', 'My card is <REDACTED: CREDIT_CARD> <REDACTED: EMAIL>', { EMAIL: 1, CREDIT_CARD: 1, SSN: 0 }],
+      ['3782 822463 10005.john@example.com', '<REDACTED: CREDIT_CARD> <REDACTED: EMAIL>', { EMAIL: 1, CREDIT_CARD: 1, SSN: 0 }],
+      ['My SSN is 123 45 6789.john@example.com', 'My SSN is <REDACTED: SSN> <REDACTED: EMAIL>', { EMAIL: 1, CREDIT_CARD: 0, SSN: 1 }],
+      ['john@example.xn--p1ai-4111 1111 1111 1111', '<REDACTED: EMAIL> <REDACTED: CREDIT_CARD>', { EMAIL: 1, CREDIT_CARD: 1, SSN: 0 }],
+      ['123456789@example.com', '<REDACTED: EMAIL>', { EMAIL: 1, CREDIT_CARD: 0, SSN: 0 }],
+    ] as const) {
+      test(JSON.stringify(input), () => {
+        const r = sanitize(input);
+        assert.equal(r.sanitized, expected);
+        assert.deepEqual(r.redactions, counts);
+        assert.ok(!/[0-9]/.test(r.sanitized.replace(/My (card|SSN) is /, '')));
+      });
+    }
+  });
+
   describe('leaves ordinary numbers alone', () => {
     for (const text of [
       'Call me at (555) 123-4567 or 555-987-6543.',
@@ -176,6 +212,7 @@ describe('sanitize: mixed and evasive input', () => {
       'Version 1.2.3.4, IP 192.168.1.1',
       'Order 12345 shipped 2024/03/01.',
       'I paid $1,234.56 on 03/04.',
+      'Room 12.\n\nWe were 34 people.',
     ]) {
       test(text, () => assert.equal(redact(text), text));
     }
@@ -211,6 +248,12 @@ describe('sanitize: mixed and evasive input', () => {
       '1,,,,'.repeat(10_000),
       '\u0661 '.repeat(25_000),
       '1\u0332'.repeat(25_000),
+      ` \u0332`.repeat(25_000),
+      `1${' '.repeat(50_000)}x`,
+      `1${' -'.repeat(25_000)}`,
+      '"a\\"'.repeat(12_500), // escaped quotes, never closed with @
+      `${'1 '.repeat(20_000)}a@b.cc`,
+      '\u2776 '.repeat(25_000),
     ];
     for (const input of inputs) {
       const start = performance.now();

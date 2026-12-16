@@ -217,6 +217,7 @@ describe('POST /secure-inquiry', () => {
       ['userId that is a card with _ separators', { userId: '4111_1111_1111_1111', message: 'hi' }],
       ['userId that is a card with : separators', { userId: '4111:1111:1111:1111', message: 'hi' }],
       ['userId that is an SSN with _ separators', { userId: '123_45_6789', message: 'hi' }],
+      ['userId that is a card with 4+ separators', { userId: '4111----1111----1111----1111', message: 'hi' }],
       ['message over the limit', { userId: 'u', message: 'x'.repeat(101) }],
       ['unknown field', { userId: 'u', message: 'hi', admin: true }],
       ['array body', [{ userId: 'u', message: 'hi' }]],
@@ -228,9 +229,18 @@ describe('POST /secure-inquiry', () => {
       });
     }
 
-    test('an empty message gets exactly one error', async () => {
-      const { body } = await inquire({ userId: 'u', message: '' });
-      assert.deepEqual(body.details, [{ path: 'message', message: 'message must not be empty' }]);
+    test('each problem gets exactly one error', async () => {
+      const cases = [
+        [{ userId: 'u', message: '' }, 'message must not be empty'],
+        [{ userId: 'u', message: 'x'.repeat(101) }, 'message must be at most 100 characters'],
+        [{ userId: 'jane@example.com', message: 'hi' }, 'userId must be 1-128 characters: letters, digits, _ . : -'],
+        [{ userId: '123_45_6789', message: 'hi' }, 'userId must not contain PII'],
+      ] as const;
+      for (const [input, message] of cases) {
+        const { body } = await inquire(input);
+        assert.equal(body.details.length, 1, JSON.stringify(body.details));
+        assert.equal(body.details[0].message, message);
+      }
     });
 
     test('rejects malformed JSON with 400', async () => {

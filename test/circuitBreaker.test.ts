@@ -151,6 +151,24 @@ describe('CircuitBreaker', () => {
     assert.deepEqual(breaker.snapshot(), { state: 'CLOSED', consecutiveFailures: 0, retryAfterMs: 0 });
   });
 
+  test('a throwing isFailure filter does not wedge the HALF_OPEN trial', async () => {
+    let time = 0;
+    const breaker = new CircuitBreaker({
+      failureThreshold: 1,
+      resetTimeoutMs: 1000,
+      now: () => time,
+      isFailure: (e) => {
+        if ((e as Error).message === 'odd') throw new Error('filter bug');
+        return true;
+      },
+    });
+    await failTimes(breaker, 1);
+    time += 1000;
+    await assert.rejects(breaker.execute(() => Promise.reject(new Error('odd'))), /filter bug/);
+    assert.equal(await breaker.execute(ok), 'ok');
+    assert.equal(breaker.snapshot().state, 'CLOSED');
+  });
+
   test('retryAfterMs is a whole number with the real (fractional) monotonic clock', async () => {
     const breaker = new CircuitBreaker({ failureThreshold: 1, resetTimeoutMs: 1000 });
     await failTimes(breaker, 1);
