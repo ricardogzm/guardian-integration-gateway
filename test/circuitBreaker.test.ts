@@ -97,14 +97,46 @@ describe('CircuitBreaker', () => {
     assert.equal(breaker.snapshot().state, 'CLOSED');
   });
 
-  test('a late success from before the trip does not close it', async () => {
-    const { breaker } = setup();
+  test('a late success from before the trip does not reset newer failures', async () => {
+    // Fails on a breaker that only ignores late results while OPEN.
+    const { breaker, advance } = setup();
     let release!: (v: string) => void;
     const slow = breaker.execute(() => new Promise<string>((r) => (release = r)));
     await failTimes(breaker, 3);
+    advance(1000);
+    await breaker.execute(ok); // recovered: CLOSED
+    await failTimes(breaker, 2);
     release('late');
     await slow;
+    assert.equal(breaker.snapshot().consecutiveFailures, 2);
+  });
+
+  test('errors rejected by isFailure do not count', async () => {
+    const breaker = new CircuitBreaker({
+      failureThreshold: 1,
+      resetTimeoutMs: 1000,
+      isFailure: (e) => !(e instanceof TypeError),
+    });
+    await assert.rejects(breaker.execute(() => Promise.reject(new TypeError('our bug'))), TypeError);
+    assert.equal(breaker.snapshot().state, 'CLOSED');
+    await failTimes(breaker, 1);
     assert.equal(breaker.snapshot().state, 'OPEN');
+  });
+
+  test('an error rejected by isFailure frees the HALF_OPEN trial without a verdict', async () => {
+    let time = 0;
+    const breaker = new CircuitBreaker({
+      failureThreshold: 1,
+      resetTimeoutMs: 1000,
+      now: () => time,
+      isFailure: (e) => !(e instanceof TypeError),
+    });
+    await failTimes(breaker, 1);
+    time += 1000;
+    await assert.rejects(breaker.execute(() => Promise.reject(new TypeError('our bug'))), TypeError);
+    assert.equal(breaker.snapshot().state, 'HALF_OPEN');
+    assert.equal(await breaker.execute(ok), 'ok'); // the next call is the trial
+    assert.equal(breaker.snapshot().state, 'CLOSED');
   });
 
   test('a late failure from before the trip does not count after recovery', async () => {
@@ -119,7 +151,15 @@ describe('CircuitBreaker', () => {
     assert.deepEqual(breaker.snapshot(), { state: 'CLOSED', consecutiveFailures: 0, retryAfterMs: 0 });
   });
 
-  test('rejects a bad threshold', () => {
+  test('retryAfterMs is a whole number with the real (fractional) monotonic clock', async () => {
+    const breaker = new CircuitBreaker({ failureThreshold: 1, resetTimeoutMs: 1000 });
+    await failTimes(breaker, 1);
+    const { retryAfterMs } = breaker.snapshot();
+    assert.ok(Number.isInteger(retryAfterMs) && retryAfterMs > 0 && retryAfterMs <= 1000, String(retryAfterMs));
+  });
+
+  test('rejects a bad threshold or reset timeout', () => {
     assert.throws(() => new CircuitBreaker({ failureThreshold: 0, resetTimeoutMs: 1 }), RangeError);
+    assert.throws(() => new CircuitBreaker({ failureThreshold: 1, resetTimeoutMs: Infinity }), RangeError);
   });
 });

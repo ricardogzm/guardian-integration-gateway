@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
@@ -46,6 +46,15 @@ describe('JsonFileAuditLog', () => {
     await new JsonFileAuditLog(path).append(record('second'));
     const parsed: AuditRecord[] = JSON.parse(await readFile(path, 'utf8'));
     assert.deepEqual(parsed.map((r) => r.id), ['first', 'second']);
+  });
+
+  test('a failed write leaves no temp file behind', async () => {
+    const sub = join(dir, 'failing');
+    const path = join(sub, 'log.json');
+    await mkdir(path, { recursive: true }); // a directory where the file should be: rename fails
+    const log = new JsonFileAuditLog(path);
+    await assert.rejects(log.append(record('x')));
+    assert.deepEqual(await readdir(sub), ['log.json']);
   });
 
   test('refuses to overwrite a corrupt file', async () => {

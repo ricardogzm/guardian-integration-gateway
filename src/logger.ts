@@ -26,3 +26,13 @@ export function createLogger(options: { silent?: boolean } = {}): Logger {
     error: (event, fields) => write('error', event, fields),
   };
 }
+
+/** "Name: message <- Cause: message <- ...", so the root cause is not lost. Capped at 5 links. */
+export function describeError(error: unknown): string {
+  const parts: string[] = [];
+  for (let e: unknown = error; e !== undefined && parts.length < 5; e = (e as Error).cause) {
+    parts.push(e instanceof Error ? `${e.name}: ${e.message}` : String(e));
+    if (!(e instanceof Error)) break;
+  }
+  return parts.join(' <- ');
+}

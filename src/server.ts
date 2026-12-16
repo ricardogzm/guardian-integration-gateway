@@ -5,7 +5,7 @@ import { loadConfig } from './config.ts';
 import { FieldCipher } from './fieldCipher.ts';
 import { InquiryService } from './inquiryService.ts';
 import { createLogger } from './logger.ts';
-import { MockAiClient } from './mockAiClient.ts';
+import { AiServiceError, MockAiClient } from './mockAiClient.ts';
 
 const logger = createLogger();
 
@@ -20,6 +20,8 @@ try {
 const breaker = new CircuitBreaker({
   failureThreshold: config.CIRCUIT_FAILURE_THRESHOLD,
   resetTimeoutMs: config.CIRCUIT_RESET_TIMEOUT_MS,
+  // Only the AI failing counts. A bug in our own code is a 500, not an outage.
+  isFailure: (error) => error instanceof AiServiceError,
   onStateChange: (from, to) => logger.warn('circuit_state_changed', { from, to }),
 });
 

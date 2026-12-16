@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { auditAad, type AiOutcome, type AuditRecord, type JsonFileAuditLog } from './auditLog.ts';
 import { CircuitOpenError, type CircuitBreaker } from './circuitBreaker.ts';
 import type { FieldCipher } from './fieldCipher.ts';
-import type { Logger } from './logger.ts';
+import { describeError, type Logger } from './logger.ts';
 import { AiServiceError, type AiClient } from './mockAiClient.ts';
 import { sanitize, type PiiType } from './sanitizer.ts';
 
@@ -30,6 +30,7 @@ export interface InquiryServiceDeps {
   auditLog: Pick<JsonFileAuditLog, 'append'>;
   logger: Logger;
   aiTimeoutMs: number;
+  /** Wall clock, for the audit timestamp. */
   now?: () => number;
 }
 
@@ -56,6 +57,7 @@ export class InquiryService {
     const { ai, breaker, cipher, auditLog, logger, aiTimeoutMs } = this.#deps;
     const requestId = randomUUID();
     const startedAt = this.#now();
+    const startedMono = performance.now(); // latency from a monotonic clock, never negative
 
     // Step 1: sanitize.
     const { sanitized, redactions } = sanitize(input.message);
@@ -87,19 +89,19 @@ export class InquiryService {
     }
 
     // Step 3: audit log.
-    const latencyMs = this.#now() - startedAt;
+    const latencyMs = Math.round(performance.now() - startedMono);
     const bound = {
       id: requestId,
       timestamp: new Date(startedAt).toISOString(),
       userId: input.userId,
       redactedMessage: sanitized,
+      redactions,
       aiOutcome: result.outcome satisfies AiOutcome,
+      latencyMs,
     };
     const record: AuditRecord = {
       ...bound,
       originalMessage: cipher.encrypt(input.message, auditAad(bound)),
-      redactions,
-      latencyMs,
     };
     await auditLog.append(record);
 
@@ -115,14 +117,4 @@ export class InquiryService {
 
     return result;
   }
-}
-
-/** "message <- cause <- cause", so a timeout's underlying reason is not lost. */
-function describeError(error: unknown): string {
-  const parts: string[] = [];
-  for (let e: unknown = error; e !== undefined && parts.length < 5; e = (e as Error).cause) {
-    parts.push(e instanceof Error ? `${e.name}: ${e.message}` : String(e));
-    if (!(e instanceof Error)) break;
-  }
-  return parts.join(' <- ');
 }

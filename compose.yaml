@@ -8,6 +8,7 @@ services:
     environment:
       # Required. Put it in .env (see .env.example). Compose refuses to start without it.
       AUDIT_ENCRYPTION_KEY: ${AUDIT_ENCRYPTION_KEY:?Set AUDIT_ENCRYPTION_KEY in .env - generate one with openssl rand -base64 32}
+      MAX_MESSAGE_LENGTH: ${MAX_MESSAGE_LENGTH:-4000}
       MOCK_AI_MODE: ${MOCK_AI_MODE:-success}
       MOCK_AI_DELAY_MS: ${MOCK_AI_DELAY_MS:-2000}
       MOCK_AI_FAILURE_RATE: ${MOCK_AI_FAILURE_RATE:-0.5}

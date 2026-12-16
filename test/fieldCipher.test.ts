@@ -45,6 +45,13 @@ describe('FieldCipher', () => {
     }
   });
 
+  test('rejects junk appended to any encoded field', () => {
+    const enc = cipher.encrypt('secret', 'r');
+    for (const field of ['iv', 'tag', 'ciphertext'] as const) {
+      assert.throws(() => cipher.decrypt({ ...enc, [field]: `${enc[field]}!!!` }, 'r'), /not canonical base64/);
+    }
+  });
+
   test('rejects an IV of the wrong length', () => {
     const enc = cipher.encrypt('secret', 'r');
     assert.throws(() => cipher.decrypt({ ...enc, iv: randomBytes(16).toString('base64') }, 'r'), /IV must be 12 bytes/);

@@ -3,7 +3,7 @@ import helmet from 'helmet';
 import { z } from 'zod';
 import type { CircuitBreaker } from './circuitBreaker.ts';
 import type { InquiryResult, InquiryService } from './inquiryService.ts';
-import type { Logger } from './logger.ts';
+import { describeError, type Logger } from './logger.ts';
 import { MOCK_AI_MODES, type MockAiClient } from './mockAiClient.ts';
 import { normalizeForMatching, sanitize } from './sanitizer.ts';
 
@@ -37,12 +37,24 @@ export function createApp(deps: AppDeps) {
       .string()
       .min(1, 'message must not be empty')
       .max(maxMessageLength, `message must be at most ${maxMessageLength} characters`)
-      // NFKC can expand one character into up to 18 ("\uFDFA"). Check the
-      // length the AI and the audit log will actually get.
-      .refine(
-        (m) => normalizeForMatching(m).length <= maxMessageLength,
-        `message must be at most ${maxMessageLength} characters after Unicode normalization`,
-      ),
+      // Lone UTF-16 surrogates would be silently replaced with U+FFFD when
+      // encrypted, so the audit log would not hold what was actually sent.
+      .refine((m) => m.isWellFormed(), 'message must be valid Unicode text')
+      // Validate what the AI and the audit log will actually get. NFKC can
+      // turn one character into 18 ("\uFDFA"), and a message of only
+      // invisible characters normalizes to nothing.
+      .superRefine((m, ctx) => {
+        if (m.length === 0) return; // already reported as empty
+        const normalized = normalizeForMatching(m);
+        if (normalized.trim().length === 0) {
+          ctx.addIssue({ code: 'custom', message: 'message must contain visible text' });
+        } else if (normalized.length > maxMessageLength) {
+          ctx.addIssue({
+            code: 'custom',
+            message: `message must be at most ${maxMessageLength} characters after Unicode normalization`,
+          });
+        }
+      }),
   });
 
   const app = express();
@@ -52,6 +64,12 @@ export function createApp(deps: AppDeps) {
   app.use(express.json({ limit: '32kb', strict: true }));
 
   app.post('/secure-inquiry', async (req: Request, res: Response) => {
+    // Answers carry user data: never cache them anywhere.
+    res.set('Cache-Control', 'no-store');
+    if (!req.is('application/json')) {
+      res.status(415).json({ error: 'unsupported_media_type', expected: 'application/json' });
+      return;
+    }
     const parsed = InquirySchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({
@@ -100,10 +118,10 @@ export function createApp(deps: AppDeps) {
       return;
     }
     // body-parser errors carry a 4xx status: bad JSON, body too large, etc.
-    const status = typeof err?.status === 'number' && err.status >= 400 && err.status < 500 ? err.status : 500;
+    const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 500 ? err.status : 500;
     if (status === 500) {
-      // Log the error type and message only. Never the request body.
-      logger.error('unhandled_error', { error: err instanceof Error ? `${err.name}: ${err.message}` : 'unknown' });
+      // Error names, messages and causes only. Never the request body.
+      logger.error('unhandled_error', { error: describeError(err) });
       res.status(500).json({ error: 'internal_error' });
       return;
     }

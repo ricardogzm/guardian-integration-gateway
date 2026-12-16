@@ -10,8 +10,8 @@ import { auditAad, JsonFileAuditLog, type AuditRecord } from '../src/auditLog.ts
 import { CircuitBreaker } from '../src/circuitBreaker.ts';
 import { FieldCipher } from '../src/fieldCipher.ts';
 import { InquiryService } from '../src/inquiryService.ts';
-import { createLogger } from '../src/logger.ts';
-import { MockAiClient } from '../src/mockAiClient.ts';
+import type { Logger, LogFields } from '../src/logger.ts';
+import { AiServiceError, MockAiClient } from '../src/mockAiClient.ts';
 
 const AI_DELAY_MS = 300;
 const dir = await mkdtemp(join(tmpdir(), 'api-test-'));
@@ -21,14 +21,26 @@ let auditPath = '';
 let ai: MockAiClient;
 let cipher: FieldCipher;
 let closeServer: () => Promise<void> = async () => {};
+let logs: { level: string; event: string; fields: LogFields }[] = [];
+
+const captureLogger: Logger = {
+  info: (event, fields = {}) => logs.push({ level: 'info', event, fields }),
+  warn: (event, fields = {}) => logs.push({ level: 'warn', event, fields }),
+  error: (event, fields = {}) => logs.push({ level: 'error', event, fields }),
+};
 
 async function start(opts: { aiTimeoutMs?: number } = {}) {
   await closeServer();
   auditPath = join(dir, `${crypto.randomUUID()}.json`);
   ai = new MockAiClient({ mode: 'success', delayMs: AI_DELAY_MS, failureRate: 0 });
   cipher = new FieldCipher(randomBytes(32));
-  const breaker = new CircuitBreaker({ failureThreshold: 3, resetTimeoutMs: 60_000 });
-  const logger = createLogger({ silent: true });
+  logs = [];
+  const breaker = new CircuitBreaker({
+    failureThreshold: 3,
+    resetTimeoutMs: 60_000,
+    isFailure: (error) => error instanceof AiServiceError, // as in server.ts
+  });
+  const logger = captureLogger;
   const service = new InquiryService({
     ai,
     breaker,
@@ -98,17 +110,42 @@ describe('POST /secure-inquiry', () => {
       { ...record, redactedMessage: 'edited' },
       { ...record, aiOutcome: 'circuit_open' as const },
       { ...record, timestamp: new Date(1).toISOString() },
+      { ...record, redactions: { EMAIL: 0, CREDIT_CARD: 0, SSN: 1 } },
+      { ...record, latencyMs: record.latencyMs + 1 },
     ]) {
       assert.throws(() => cipher.decrypt(tampered.originalMessage, auditAad(tampered)));
     }
   });
 
-  test('a bug in our own code is a 500, not a "Service Busy" fallback', async () => {
-    ai.generate = () => Promise.reject(new TypeError('cannot read properties of undefined'));
-    const { res, body } = await inquire({ userId: 'u', message: 'hi' });
-    assert.equal(res.status, 500);
-    assert.deepEqual(body, { error: 'internal_error' });
+  test('a bug in our own code is a 500, logged with its cause, and never trips the breaker', async () => {
+    ai.generate = () =>
+      Promise.reject(new TypeError('wrapper bug', { cause: new Error('root cause details') }));
+    for (let i = 0; i < 4; i++) {
+      const { res, body } = await inquire({ userId: 'u', message: 'hi' });
+      assert.equal(res.status, 500, `request ${i + 1}`);
+      assert.deepEqual(body, { error: 'internal_error' });
+    }
+    const health = await (await fetch(`${baseUrl}/health`)).json();
+    assert.deepEqual(health.circuit, { state: 'CLOSED', consecutiveFailures: 0, retryAfterMs: 0 });
+
+    const errors = logs.filter((l) => l.event === 'unhandled_error');
+    assert.equal(errors.length, 4);
+    assert.equal(errors[0]?.fields.error, 'TypeError: wrapper bug <- Error: root cause details');
     await assert.rejects(readFile(auditPath), { code: 'ENOENT' });
+  });
+
+  test('responses are marked uncacheable', async () => {
+    const { res } = await inquire({ userId: 'u', message: 'hi' });
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+  });
+
+  test('logs never contain the message text', async () => {
+    ai.mode = 'failure';
+    await inquire({ userId: 'u', message: 'secret jane@example.com 123-45-6789 plain-words' });
+    const dump = JSON.stringify(logs);
+    for (const needle of ['jane', '123-45', 'plain-words', 'REDACTED']) {
+      assert.ok(!dump.includes(needle), `log contains ${needle}`);
+    }
   });
 
   test('sends only the redacted text to the AI', async () => {
@@ -175,6 +212,11 @@ describe('POST /secure-inquiry', () => {
       ['userId that is an email', { userId: 'jane@example.com', message: 'hi' }],
       ['userId that is an SSN', { userId: '123-45-6789', message: 'hi' }],
       ['message that expands past the limit under NFKC', { userId: 'u', message: '\uFDFA'.repeat(10) }],
+      ['message of only invisible characters', { userId: 'u', message: '\u200B\u200B\uFE0F' }],
+      ['message with a lone surrogate', { userId: 'u', message: 'hi \uD800 there' }],
+      ['userId that is a card with _ separators', { userId: '4111_1111_1111_1111', message: 'hi' }],
+      ['userId that is a card with : separators', { userId: '4111:1111:1111:1111', message: 'hi' }],
+      ['userId that is an SSN with _ separators', { userId: '123_45_6789', message: 'hi' }],
       ['message over the limit', { userId: 'u', message: 'x'.repeat(101) }],
       ['unknown field', { userId: 'u', message: 'hi', admin: true }],
       ['array body', [{ userId: 'u', message: 'hi' }]],
@@ -186,15 +228,27 @@ describe('POST /secure-inquiry', () => {
       });
     }
 
+    test('an empty message gets exactly one error', async () => {
+      const { body } = await inquire({ userId: 'u', message: '' });
+      assert.deepEqual(body.details, [{ path: 'message', message: 'message must not be empty' }]);
+    });
+
     test('rejects malformed JSON with 400', async () => {
       const { res } = await inquire('{"userId": "u", "message": ');
       assert.equal(res.status, 400);
     });
 
-    test('rejects a non-JSON content type', async () => {
-      const res = await fetch(`${baseUrl}/secure-inquiry`, { method: 'POST', body: 'userId=u&message=hi' });
-      assert.equal(res.status, 400);
-    });
+    for (const contentType of ['text/plain', 'application/x-www-form-urlencoded', undefined]) {
+      test(`rejects content type ${contentType ?? '(none)'} with 415`, async () => {
+        const res = await fetch(`${baseUrl}/secure-inquiry`, {
+          method: 'POST',
+          headers: contentType ? { 'content-type': contentType } : {},
+          body: contentType ? 'userId=u&message=hi' : null,
+        });
+        assert.equal(res.status, 415);
+        assert.equal((await res.json()).error, 'unsupported_media_type');
+      });
+    }
 
     test('nothing is audited for a rejected request', async () => {
       await inquire({ userId: 'u' });

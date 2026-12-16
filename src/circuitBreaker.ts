@@ -25,7 +25,13 @@ export interface CircuitBreakerOptions {
   failureThreshold: number;
   /** How long to stay OPEN before letting a trial call through. */
   resetTimeoutMs: number;
-  /** Injectable clock, for tests. */
+  /**
+   * Which errors count as the dependency failing. Defaults to all. Pass a
+   * filter so a bug in our own code is not mistaken for an outage: it
+   * neither counts toward tripping nor uses up the HALF_OPEN trial.
+   */
+  isFailure?: (error: unknown) => boolean;
+  /** Injectable clock, for tests. Defaults to a monotonic clock, so wall-clock (NTP) jumps cannot stretch or skip the cool-down. */
   now?: () => number;
   /**
    * Observer for transitions. It runs inside execute(), so if it throws, the
@@ -60,6 +66,7 @@ export class CircuitBreaker {
   readonly #threshold: number;
   readonly #resetTimeoutMs: number;
   readonly #now: () => number;
+  readonly #isFailure: (error: unknown) => boolean;
   readonly #onStateChange: CircuitBreakerOptions['onStateChange'];
 
   #state: CircuitState = 'CLOSED';
@@ -72,22 +79,28 @@ export class CircuitBreaker {
     if (!Number.isInteger(options.failureThreshold) || options.failureThreshold < 1) {
       throw new RangeError('failureThreshold must be a positive integer');
     }
-    if (!(options.resetTimeoutMs >= 0)) {
-      throw new RangeError('resetTimeoutMs must be >= 0');
+    if (!Number.isFinite(options.resetTimeoutMs) || options.resetTimeoutMs < 0) {
+      throw new RangeError('resetTimeoutMs must be a finite number >= 0');
     }
     this.#threshold = options.failureThreshold;
     this.#resetTimeoutMs = options.resetTimeoutMs;
-    this.#now = options.now ?? Date.now;
+    this.#now = options.now ?? (() => performance.now());
+    this.#isFailure = options.isFailure ?? (() => true);
     this.#onStateChange = options.onStateChange;
   }
 
+  /**
+   * Runs `fn` through the breaker. `fn` must enforce its own timeout: a call
+   * that never settles would hold the HALF_OPEN trial forever.
+   */
   async execute<T>(fn: () => Promise<T>): Promise<T> {
     const ticket = this.#admit();
     let result: T;
     try {
       result = await fn();
     } catch (error) {
-      this.#settle(false, ticket);
+      if (this.#isFailure(error)) this.#settle(false, ticket);
+      else this.#release(ticket);
       throw error;
     }
     this.#settle(true, ticket);
@@ -137,6 +150,11 @@ export class CircuitBreaker {
     }
   }
 
+  /** The call ended with an error that is not the dependency's fault: no verdict either way. */
+  #release(ticket: Ticket): void {
+    if (ticket.isTrial) this.#trialInFlight = false; // the next call becomes the trial
+  }
+
   /** OPEN becomes HALF_OPEN lazily, once the reset timeout has passed. */
   #refresh(): void {
     if (this.#state === 'OPEN' && this.#retryAfterMs() === 0) {
@@ -144,8 +162,9 @@ export class CircuitBreaker {
     }
   }
 
+  /** Whole milliseconds, rounded up: the monotonic clock is fractional, and 0 must mean "now". */
   #retryAfterMs(): number {
-    return Math.max(0, this.#openedAt + this.#resetTimeoutMs - this.#now());
+    return Math.max(0, Math.ceil(this.#openedAt + this.#resetTimeoutMs - this.#now()));
   }
 
   #open(): void {

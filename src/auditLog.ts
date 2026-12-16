@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import type { EncryptedField } from './fieldCipher.ts';
 import type { PiiType } from './sanitizer.ts';
@@ -22,11 +22,23 @@ export interface AuditRecord {
 
 /**
  * Associated data for encrypting `originalMessage`. Binds the ciphertext to
- * the record's other fields, so editing userId, timestamp, the redacted text
- * or the outcome in the file makes decryption fail. Tampering shows.
+ * every other field of the record, so editing any of them in the file (or
+ * moving the ciphertext to another record) makes decryption fail.
+ * A fixed-order array, so the encoding is unambiguous.
  */
-export function auditAad(record: Pick<AuditRecord, 'id' | 'timestamp' | 'userId' | 'redactedMessage' | 'aiOutcome'>): string {
-  return JSON.stringify([record.id, record.timestamp, record.userId, record.redactedMessage, record.aiOutcome]);
+export function auditAad(record: Omit<AuditRecord, 'originalMessage'>): string {
+  const { EMAIL, CREDIT_CARD, SSN } = record.redactions;
+  return JSON.stringify([
+    record.id,
+    record.timestamp,
+    record.userId,
+    record.redactedMessage,
+    EMAIL,
+    CREDIT_CARD,
+    SSN,
+    record.aiOutcome,
+    record.latencyMs,
+  ]);
 }
 
 /**
@@ -34,8 +46,10 @@ export function auditAad(record: Pick<AuditRecord, 'id' | 'timestamp' | 'userId'
  *
  * - Writes are serialized through a promise queue, so concurrent requests
  *   cannot interleave a read-modify-write and lose records.
- * - Each write goes to a temp file that is then renamed over the real one.
- *   Rename is atomic, so a crash mid-write cannot leave half a JSON file.
+ * - Each write goes to a temp file that is fsynced, then renamed over the
+ *   real one, then the directory is fsynced. Rename is atomic and the syncs
+ *   put the data on disk first, so neither a process crash nor a power loss
+ *   can leave half a JSON file.
  * - If the existing file is not valid JSON, appends fail loudly instead of
  *   overwriting it. Audit data is never thrown away silently.
  */
@@ -67,8 +81,16 @@ export class JsonFileAuditLog {
     // Unique per write, so two logs on the same file can never share a temp file.
     const tmp = `${this.#path}.${randomUUID()}.tmp`;
     try {
-      await writeFile(tmp, `${JSON.stringify(updated, null, 2)}\n`, { mode: 0o600 });
+      // 'wx': fail rather than reuse an existing file at that path.
+      const file = await open(tmp, 'wx', 0o600);
+      try {
+        await file.writeFile(`${JSON.stringify(updated, null, 2)}\n`);
+        await file.sync();
+      } finally {
+        await file.close();
+      }
       await rename(tmp, this.#path);
+      await fsyncDir(dirname(this.#path));
     } catch (error) {
       // Don't leave a stray copy of the whole audit log behind. The original error wins.
       await rm(tmp, { force: true }).catch(() => {});
@@ -92,5 +114,18 @@ export class JsonFileAuditLog {
       throw new Error(`Audit log at ${this.#path} is not a JSON array; refusing to overwrite it`);
     }
     return (this.#records = parsed as AuditRecord[]);
+  }
+}
+
+/** Makes a rename durable. Some platforms cannot fsync a directory; that is not an error there. */
+async function fsyncDir(dir: string): Promise<void> {
+  const handle = await open(dir, 'r');
+  try {
+    await handle.sync();
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'EINVAL' && code !== 'EISDIR' && code !== 'EPERM') throw error;
+  } finally {
+    await handle.close();
   }
 }

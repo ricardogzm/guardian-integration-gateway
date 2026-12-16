@@ -37,6 +37,13 @@ export function decodeKey(encoded: string): Buffer {
   return key;
 }
 
+/** Base64 decode that rejects junk characters and trailing data instead of skipping them. */
+function strictBase64(value: string, field: string): Buffer {
+  const buf = Buffer.from(value, 'base64');
+  if (buf.toString('base64') !== value) throw new Error(`${field} is not canonical base64`);
+  return buf;
+}
+
 export class FieldCipher {
   readonly keyId: string;
   readonly #key: Buffer;
@@ -71,8 +78,9 @@ export class FieldCipher {
   decrypt(field: EncryptedField, associatedData: string): string {
     if (field.alg !== 'aes-256-gcm') throw new Error(`Unsupported algorithm: ${field.alg}`);
     if (field.keyId !== this.keyId) throw new Error(`Encrypted with a different key (${field.keyId})`);
-    const iv = Buffer.from(field.iv, 'base64');
-    const tag = Buffer.from(field.tag, 'base64');
+    const iv = strictBase64(field.iv, 'iv');
+    const tag = strictBase64(field.tag, 'tag');
+    const ciphertext = strictBase64(field.ciphertext, 'ciphertext');
     // Without these checks GCM accepts a tag cut down to 4 bytes, which makes forgery feasible.
     if (iv.length !== IV_BYTES) throw new Error(`IV must be ${IV_BYTES} bytes, got ${iv.length}`);
     if (tag.length !== TAG_BYTES) throw new Error(`Auth tag must be ${TAG_BYTES} bytes, got ${tag.length}`);
@@ -80,7 +88,7 @@ export class FieldCipher {
     decipher.setAAD(Buffer.from(associatedData, 'utf8'));
     decipher.setAuthTag(tag);
     return Buffer.concat([
-      decipher.update(Buffer.from(field.ciphertext, 'base64')),
+      decipher.update(ciphertext),
       decipher.final(),
     ]).toString('utf8');
   }
