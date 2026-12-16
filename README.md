@@ -4,6 +4,8 @@ A middleware service between users and an external AI provider. It strips PII (p
 
 **Stack:** Node.js 24, Express 5, TypeScript (run natively by Node, no build step), Zod, Docker + Compose.
 
+**Demo:** [37-second video](demo/demo.mp4) of `./scripts/demo.sh` running against the service (no sound).
+
 ## Quick start
 
 ```sh
