@@ -1,0 +1,31 @@
+services:
+  gateway:
+    build: .
+    image: guardian-integration-gateway:local
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      # Required. Put it in .env (see .env.example). Compose refuses to start without it.
+      AUDIT_ENCRYPTION_KEY: ${AUDIT_ENCRYPTION_KEY:?Set AUDIT_ENCRYPTION_KEY in .env - generate one with openssl rand -base64 32}
+      MOCK_AI_MODE: ${MOCK_AI_MODE:-success}
+      MOCK_AI_DELAY_MS: ${MOCK_AI_DELAY_MS:-2000}
+      MOCK_AI_FAILURE_RATE: ${MOCK_AI_FAILURE_RATE:-0.5}
+      AI_TIMEOUT_MS: ${AI_TIMEOUT_MS:-5000}
+      CIRCUIT_FAILURE_THRESHOLD: ${CIRCUIT_FAILURE_THRESHOLD:-3}
+      CIRCUIT_RESET_TIMEOUT_MS: ${CIRCUIT_RESET_TIMEOUT_MS:-15000}
+      # Demo only: lets scripts/demo.sh flip the mock AI into failure mode.
+      ENABLE_MOCK_CONTROLS: ${ENABLE_MOCK_CONTROLS:-true}
+    volumes:
+      - audit-data:/app/data
+    # Hardening: read-only root FS, no Linux capabilities, no privilege escalation.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+volumes:
+  audit-data:

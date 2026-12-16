@@ -1,0 +1,113 @@
+import assert from 'node:assert/strict';
+import { describe, test } from 'node:test';
+import { CircuitBreaker, CircuitOpenError, type CircuitState } from '../src/circuitBreaker.ts';
+
+function setup(threshold = 3, resetTimeoutMs = 1000) {
+  let time = 0;
+  const transitions: string[] = [];
+  const breaker = new CircuitBreaker({
+    failureThreshold: threshold,
+    resetTimeoutMs,
+    now: () => time,
+    onStateChange: (from: CircuitState, to: CircuitState) => transitions.push(`${from}->${to}`),
+  });
+  return {
+    breaker,
+    transitions,
+    advance: (ms: number) => {
+      time += ms;
+    },
+  };
+}
+
+const ok = () => Promise.resolve('ok');
+const boom = () => Promise.reject(new Error('boom'));
+
+async function failTimes(breaker: CircuitBreaker, n: number) {
+  for (let i = 0; i < n; i++) await assert.rejects(breaker.execute(boom), /boom/);
+}
+
+describe('CircuitBreaker', () => {
+  test('stays CLOSED below the threshold', async () => {
+    const { breaker } = setup();
+    await failTimes(breaker, 2);
+    assert.equal(breaker.snapshot().state, 'CLOSED');
+    assert.equal(breaker.snapshot().consecutiveFailures, 2);
+  });
+
+  test('a success resets the count: failures must be in a row', async () => {
+    const { breaker } = setup();
+    await failTimes(breaker, 2);
+    await breaker.execute(ok);
+    await failTimes(breaker, 2);
+    assert.equal(breaker.snapshot().state, 'CLOSED');
+  });
+
+  test('opens on the 3rd consecutive failure', async () => {
+    const { breaker, transitions } = setup();
+    await failTimes(breaker, 3);
+    assert.equal(breaker.snapshot().state, 'OPEN');
+    assert.deepEqual(transitions, ['CLOSED->OPEN']);
+  });
+
+  test('when OPEN, rejects at once without calling the dependency', async () => {
+    const { breaker } = setup();
+    await failTimes(breaker, 3);
+    let called = false;
+    await assert.rejects(
+      breaker.execute(async () => {
+        called = true;
+        return 'x';
+      }),
+      (err: unknown) => err instanceof CircuitOpenError && err.retryAfterMs === 1000,
+    );
+    assert.equal(called, false);
+  });
+
+  test('after the reset timeout, a successful trial closes it', async () => {
+    const { breaker, advance, transitions } = setup();
+    await failTimes(breaker, 3);
+    advance(1000);
+    assert.equal(breaker.snapshot().state, 'HALF_OPEN');
+    assert.equal(await breaker.execute(ok), 'ok');
+    assert.equal(breaker.snapshot().state, 'CLOSED');
+    assert.equal(breaker.snapshot().consecutiveFailures, 0);
+    assert.deepEqual(transitions, ['CLOSED->OPEN', 'OPEN->HALF_OPEN', 'HALF_OPEN->CLOSED']);
+  });
+
+  test('a failed trial re-opens it and restarts the timer', async () => {
+    const { breaker, advance } = setup();
+    await failTimes(breaker, 3);
+    advance(1000);
+    await failTimes(breaker, 1);
+    assert.equal(breaker.snapshot().state, 'OPEN');
+    assert.equal(breaker.snapshot().retryAfterMs, 1000);
+  });
+
+  test('HALF_OPEN lets exactly one trial through', async () => {
+    const { breaker, advance } = setup();
+    await failTimes(breaker, 3);
+    advance(1000);
+
+    let release!: (v: string) => void;
+    const trial = breaker.execute(() => new Promise<string>((r) => (release = r)));
+    await assert.rejects(breaker.execute(ok), CircuitOpenError);
+    release('done');
+    assert.equal(await trial, 'done');
+    assert.equal(breaker.snapshot().state, 'CLOSED');
+  });
+
+  test('a late success from before the trip does not close it', async () => {
+    const { breaker } = setup();
+    let release!: (v: string) => void;
+    const slow = breaker.execute(() => new Promise<string>((r) => (release = r)));
+    await failTimes(breaker, 3);
+    release('late');
+    await slow;
+    assert.equal(breaker.snapshot().state, 'OPEN');
+  });
+
+  test('rejects a bad threshold', () => {
+    assert.throws(() => new CircuitBreaker({ failureThreshold: 0, resetTimeoutMs: 1 }), RangeError);
+  });
+});

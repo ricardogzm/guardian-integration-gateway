@@ -1,0 +1,28 @@
+{
+  "name": "guardian-integration-gateway",
+  "version": "1.0.0",
+  "description": "Secure middleware that redacts PII before calling an AI service, with a circuit breaker and an encrypted audit log.",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node src/server.ts",
+    "dev": "node --watch src/server.ts",
+    "test": "node --test 'test/**/*.test.ts'",
+    "typecheck": "tsc --noEmit",
+    "decrypt-audit": "node scripts/decrypt-audit.ts",
+    "demo": "./scripts/demo.sh"
+  },
+  "dependencies": {
+    "express": "^5.3.0",
+    "helmet": "^9.0.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^24.0.0",
+    "typescript": "^7.0.2"
+  }
+}
