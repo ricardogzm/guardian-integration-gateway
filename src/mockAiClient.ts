@@ -57,7 +57,8 @@ export class MockAiClient implements AiClient {
 
       const onAbort = () => {
         clearTimeout(timer);
-        reject(new AiServiceError('AI call timed out', { cause: signal?.reason }));
+        const timedOut = (signal?.reason as Error | undefined)?.name === 'TimeoutError';
+        reject(new AiServiceError(timedOut ? 'AI call timed out' : 'AI call aborted', { cause: signal?.reason }));
       };
 
       const timer =

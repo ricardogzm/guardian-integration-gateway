@@ -12,9 +12,10 @@
  * - HALF_OPEN: exactly one trial call goes through. Everyone else is still
  *   rejected at once until the trial settles.
  *
- * Calls that were admitted while CLOSED but settle after the breaker has
- * tripped are ignored. A late success must not close a breaker that tripped
- * because of newer failures.
+ * Results are tied to the state they were admitted in. Every transition
+ * bumps an epoch; a call that settles in a later epoch is ignored. So a slow
+ * call from before a trip cannot close the breaker early, and cannot count
+ * against it after it has recovered.
  */
 
 export type CircuitState = 'CLOSED' | 'OPEN' | 'HALF_OPEN';
@@ -26,6 +27,10 @@ export interface CircuitBreakerOptions {
   resetTimeoutMs: number;
   /** Injectable clock, for tests. */
   now?: () => number;
+  /**
+   * Observer for transitions. It runs inside execute(), so if it throws, the
+   * error reaches the caller (loudly, not swallowed). Keep it side-effect only.
+   */
   onStateChange?: (from: CircuitState, to: CircuitState) => void;
 }
 
@@ -46,6 +51,11 @@ export class CircuitOpenError extends Error {
   }
 }
 
+interface Ticket {
+  epoch: number;
+  isTrial: boolean;
+}
+
 export class CircuitBreaker {
   readonly #threshold: number;
   readonly #resetTimeoutMs: number;
@@ -56,6 +66,7 @@ export class CircuitBreaker {
   #consecutiveFailures = 0;
   #openedAt = 0;
   #trialInFlight = false;
+  #epoch = 0;
 
   constructor(options: CircuitBreakerOptions) {
     if (!Number.isInteger(options.failureThreshold) || options.failureThreshold < 1) {
@@ -71,15 +82,15 @@ export class CircuitBreaker {
   }
 
   async execute<T>(fn: () => Promise<T>): Promise<T> {
-    const isTrial = this.#admit();
+    const ticket = this.#admit();
     let result: T;
     try {
       result = await fn();
     } catch (error) {
-      this.#settle(false, isTrial);
+      this.#settle(false, ticket);
       throw error;
     }
-    this.#settle(true, isTrial);
+    this.#settle(true, ticket);
     return result;
   }
 
@@ -92,30 +103,31 @@ export class CircuitBreaker {
     };
   }
 
-  /** Lets the call through or throws. Returns true if this call is the HALF_OPEN trial. */
-  #admit(): boolean {
+  /** Lets the call through or throws. The ticket records the epoch and whether this is the HALF_OPEN trial. */
+  #admit(): Ticket {
     this.#refresh();
     switch (this.#state) {
       case 'CLOSED':
-        return false;
+        return { epoch: this.#epoch, isTrial: false };
       case 'OPEN':
         throw new CircuitOpenError(this.#retryAfterMs());
       case 'HALF_OPEN':
         if (this.#trialInFlight) throw new CircuitOpenError(0);
         this.#trialInFlight = true;
-        return true;
+        return { epoch: this.#epoch, isTrial: true };
     }
   }
 
-  #settle(ok: boolean, isTrial: boolean): void {
-    if (isTrial) {
+  #settle(ok: boolean, ticket: Ticket): void {
+    if (ticket.isTrial) {
+      // Only one trial exists and nothing else moves the state while it runs.
       this.#trialInFlight = false;
       if (ok) this.#close();
       else this.#open();
       return;
     }
-    // Stale result from a call admitted before the breaker tripped.
-    if (this.#state !== 'CLOSED') return;
+    // Admitted in an earlier epoch: the breaker has moved on since.
+    if (ticket.epoch !== this.#epoch) return;
 
     if (ok) {
       this.#consecutiveFailures = 0;
@@ -150,6 +162,7 @@ export class CircuitBreaker {
     const from = this.#state;
     if (from === to) return;
     this.#state = to;
+    this.#epoch += 1;
     this.#onStateChange?.(from, to);
   }
 }

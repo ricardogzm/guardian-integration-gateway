@@ -1,4 +1,5 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import type { EncryptedField } from './fieldCipher.ts';
 import type { PiiType } from './sanitizer.ts';
@@ -10,13 +11,22 @@ export interface AuditRecord {
   id: string;
   timestamp: string;
   userId: string;
-  /** The message as the user sent it. Encrypted; AAD is the record id. */
+  /** The message as the user sent it. Encrypted; AAD is `auditAad(record)`. */
   originalMessage: EncryptedField;
   /** The message after PII redaction. This is what the AI saw. */
   redactedMessage: string;
   redactions: Record<PiiType, number>;
   aiOutcome: AiOutcome;
   latencyMs: number;
+}
+
+/**
+ * Associated data for encrypting `originalMessage`. Binds the ciphertext to
+ * the record's other fields, so editing userId, timestamp, the redacted text
+ * or the outcome in the file makes decryption fail. Tampering shows.
+ */
+export function auditAad(record: Pick<AuditRecord, 'id' | 'timestamp' | 'userId' | 'redactedMessage' | 'aiOutcome'>): string {
+  return JSON.stringify([record.id, record.timestamp, record.userId, record.redactedMessage, record.aiOutcome]);
 }
 
 /**
@@ -53,10 +63,17 @@ export class JsonFileAuditLog {
   async #write(record: AuditRecord): Promise<void> {
     const records = await this.#load();
     const updated = [...records, record];
-    await mkdir(dirname(this.#path), { recursive: true });
-    const tmp = `${this.#path}.${process.pid}.tmp`;
-    await writeFile(tmp, `${JSON.stringify(updated, null, 2)}\n`, { mode: 0o600 });
-    await rename(tmp, this.#path);
+    await mkdir(dirname(this.#path), { recursive: true, mode: 0o700 });
+    // Unique per write, so two logs on the same file can never share a temp file.
+    const tmp = `${this.#path}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(tmp, `${JSON.stringify(updated, null, 2)}\n`, { mode: 0o600 });
+      await rename(tmp, this.#path);
+    } catch (error) {
+      // Don't leave a stray copy of the whole audit log behind. The original error wins.
+      await rm(tmp, { force: true }).catch(() => {});
+      throw error;
+    }
     // Only commit to memory once the file is safely on disk.
     this.#records = updated;
   }

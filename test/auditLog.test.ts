@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
@@ -37,6 +37,7 @@ describe('JsonFileAuditLog', () => {
     const parsed: AuditRecord[] = JSON.parse(await readFile(path, 'utf8'));
     assert.equal(parsed.length, 100);
     assert.equal(new Set(parsed.map((r) => r.id)).size, 100);
+    assert.deepEqual((await readdir(dir)).filter((f) => f.endsWith('.tmp')), []);
   });
 
   test('keeps existing records across restarts', async () => {

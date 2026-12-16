@@ -5,6 +5,7 @@ import type { CircuitBreaker } from './circuitBreaker.ts';
 import type { InquiryResult, InquiryService } from './inquiryService.ts';
 import type { Logger } from './logger.ts';
 import { MOCK_AI_MODES, type MockAiClient } from './mockAiClient.ts';
+import { normalizeForMatching, sanitize } from './sanitizer.ts';
 
 export interface AppDeps {
   service: InquiryService;
@@ -24,13 +25,24 @@ const STATUS_BY_OUTCOME: Record<InquiryResult['outcome'], number> = {
 export function createApp(deps: AppDeps) {
   const { service, breaker, logger, maxMessageLength, mockControls } = deps;
 
-  // Printable ASCII, no whitespace: keeps ids out of log-injection territory.
   const InquirySchema = z.strictObject({
-    userId: z.string().regex(/^[\x21-\x7E]{1,128}$/, 'userId must be 1-128 printable ASCII characters with no spaces'),
+    // An opaque id. The narrow charset rules out log injection and emails;
+    // the sanitize check rules out an SSN or card number used as an id.
+    // userId is stored and logged in plaintext, so it must not be PII.
+    userId: z
+      .string()
+      .regex(/^[A-Za-z0-9_.:-]{1,128}$/, 'userId must be 1-128 characters: letters, digits, _ . : -')
+      .refine((id) => sanitize(id).sanitized === id, 'userId must not contain PII'),
     message: z
       .string()
       .min(1, 'message must not be empty')
-      .max(maxMessageLength, `message must be at most ${maxMessageLength} characters`),
+      .max(maxMessageLength, `message must be at most ${maxMessageLength} characters`)
+      // NFKC can expand one character into up to 18 ("\uFDFA"). Check the
+      // length the AI and the audit log will actually get.
+      .refine(
+        (m) => normalizeForMatching(m).length <= maxMessageLength,
+        `message must be at most ${maxMessageLength} characters after Unicode normalization`,
+      ),
   });
 
   const app = express();
@@ -81,7 +93,12 @@ export function createApp(deps: AppDeps) {
     res.status(404).json({ error: 'not_found' });
   });
 
-  const errorHandler: ErrorRequestHandler = (err, _req, res, _next) => {
+  const errorHandler: ErrorRequestHandler = (err, _req, res, next) => {
+    // Response already started: only Express can clean up (it closes the socket).
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
     // body-parser errors carry a 4xx status: bad JSON, body too large, etc.
     const status = typeof err?.status === 'number' && err.status >= 400 && err.status < 500 ? err.status : 500;
     if (status === 500) {

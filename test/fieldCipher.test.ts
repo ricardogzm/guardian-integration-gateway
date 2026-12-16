@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { describe, test } from 'node:test';
-import { FieldCipher } from '../src/fieldCipher.ts';
+import { decodeKey, FieldCipher } from '../src/fieldCipher.ts';
 
 describe('FieldCipher', () => {
   const cipher = new FieldCipher(randomBytes(32));
@@ -35,6 +35,26 @@ describe('FieldCipher', () => {
   test('a different key cannot decrypt', () => {
     const enc = cipher.encrypt('secret', 'r');
     assert.throws(() => new FieldCipher(randomBytes(32)).decrypt(enc, 'r'), /different key/);
+  });
+
+  test('rejects a truncated auth tag (GCM accepts 4 bytes by default)', () => {
+    const enc = cipher.encrypt('secret', 'r');
+    for (const len of [12, 8, 4]) {
+      const tag = Buffer.from(enc.tag, 'base64').subarray(0, len).toString('base64');
+      assert.throws(() => cipher.decrypt({ ...enc, tag }, 'r'), /Auth tag must be 16 bytes/);
+    }
+  });
+
+  test('rejects an IV of the wrong length', () => {
+    const enc = cipher.encrypt('secret', 'r');
+    assert.throws(() => cipher.decrypt({ ...enc, iv: randomBytes(16).toString('base64') }, 'r'), /IV must be 12 bytes/);
+  });
+
+  test('decodes keys strictly: junk or trailing data is an error, not ignored', () => {
+    const good = randomBytes(32).toString('base64');
+    assert.equal(decodeKey(`  ${good}\n`).length, 32);
+    assert.throws(() => decodeKey(`!!!not valid base64!!! ${'A'.repeat(29)}`), /32 bytes/);
+    assert.throws(() => decodeKey(`${'A'.repeat(43)}=extra-ignored-chars`), /32 bytes/);
   });
 
   test('rejects keys that are not 32 bytes', () => {

@@ -15,7 +15,7 @@ docker compose up -d --build
 
 Without Docker: `npm ci && AUDIT_ENCRYPTION_KEY=$(openssl rand -base64 32) npm start`.
 
-Run the tests: `npm test` (61 tests). Typecheck: `npm run typecheck`.
+Run the tests: `npm test` (91 tests). Typecheck: `npm run typecheck`.
 
 ## The endpoint
 
@@ -74,12 +74,14 @@ Code map:
 
 Replaces emails, credit cards and SSNs with `<REDACTED: EMAIL>`, `<REDACTED: CREDIT_CARD>` and `<REDACTED: SSN>`.
 
-- **Fails closed.** Any 13-19 digit number in a card layout is redacted, Luhn-valid or not. A false positive costs a little context. A false negative sends PII to a third party.
-- **Cards:** solid 13-19 digit runs, 4-4-4-4(-3) groups, Amex 4-6-5. Separators can be spaces, dashes or dots, and can be mixed.
-- **SSNs:** `123-45-6789`, `123 45 6789`, `123.45.6789`, or any standalone run of exactly 9 digits (per the spec).
+- **Fails closed.** Any 13-19 digits in a row are redacted as a card, Luhn-valid or not, whatever the grouping. A false positive costs a little context. A false negative sends PII to a third party. The known cost: a run of small numbers like `10 20 30 40 50 60 70` (14 digits) is redacted too.
+- **Cards:** 13-19 digits with or without separators between them, so every layout is covered (Visa 4-4-4-4, Amex 4-6-5, Diners 4-6-4, 19-digit) and none is half-redacted. A separator is up to two spaces, or one of `. / -` with optional spaces around it (`4111 - 1111`). Separators can be mixed.
+- **SSNs:** `123-45-6789` with any of those separators, or any standalone run of exactly 9 digits (per the spec).
+- **Emails:** Unicode letters allowed (`josé@example.com`, `user@münchen.de`), plus punycode TLDs and apostrophes (`o'connor@...`).
 - **Order matters:** emails, then cards, then SSNs. So `123456789@x.com` is one email, not an SSN, and a card number is never half-matched as an SSN.
 - **No ReDoS:** every quantifier is bounded and digit runs are anchored with lookarounds. A test feeds 50,000-character hostile strings and checks each runs in under 250 ms (actual: a few ms).
-- **Unicode:** input is NFKC-normalized first, so full-width digits like `１２３-４５-６７８９` are caught.
+- **Unicode evasion:** input is NFKC-normalized (full-width `１２３`, non-breaking spaces), invisible characters are stripped (zero-width spaces, soft hyphens, BOM), and every Unicode dash and the minus sign become `-`. So `123–45–6789` and `123-\u200B45-6789` are caught. Side effect: emoji built with zero-width joiners (👨‍👩‍👧) reach the AI as separate emoji.
+- **The length cap applies after normalization**, since NFKC can turn one character into 18.
 - **Only the redacted text reaches the AI.** A test asserts this.
 
 ### Step 2: Mock AI call
@@ -103,14 +105,14 @@ Each request appends a record to `data/audit-log.json`:
 }
 ```
 
-- **AES-256-GCM**, a fresh random IV per record. GCM's auth tag detects tampering.
-- **The record id is bound in as associated data (AAD).** Copying a ciphertext into another record makes it fail to decrypt.
-- **`keyId`** is a SHA-256 fingerprint of the key, ready for key rotation. The key itself is never stored; it comes from `AUDIT_ENCRYPTION_KEY`. The service refuses to start without a valid 32-byte key.
-- **Safe writes:** appends go through a promise queue (no lost records under concurrency; a test fires 100 at once) and are written to a temp file then renamed (atomic, so a crash cannot leave half a file). A corrupt file is never overwritten.
+- **AES-256-GCM**, a fresh random IV per record, full 16-byte auth tag enforced. (By default Node accepts a tag cut to 4 bytes, which makes forgery feasible. Decryption rejects that.)
+- **The record's other fields are bound in as associated data (AAD):** `id`, `timestamp`, `userId`, `redactedMessage`, `aiOutcome`. Editing any of them in the file, or copying a ciphertext into another record, makes decryption fail. Tampering shows.
+- **`keyId`** is a SHA-256 fingerprint of the key, ready for key rotation. The key itself is never stored; it comes from `AUDIT_ENCRYPTION_KEY`. The service refuses to start unless the key is exactly 32 bytes of canonical base64 (`Buffer.from` silently ignores junk characters, so that is checked explicitly).
+- **Safe writes:** appends go through a promise queue (no lost records under concurrency; a test fires 100 at once) and are written to a uniquely named temp file then renamed (atomic, so a crash cannot leave half a file). A failed write removes its temp file. A corrupt file is never overwritten.
 - **Fail closed:** if the audit write fails, the request fails with 500. There is never an answer without an audit record.
 - Every request is audited, including failures and circuit-open fallbacks. Requests rejected by validation are not.
 
-Decrypt to check: `docker compose exec gateway node scripts/decrypt-audit.ts`
+Decrypt to check: `docker compose exec gateway node scripts/decrypt-audit.ts`. It exits non-zero if any record fails to decrypt.
 
 ### The twist: Circuit breaker
 
@@ -124,15 +126,18 @@ CLOSED ──3 failures in a row──▶ OPEN ──15 s (CIRCUIT_RESET_TIMEOUT
 - **CLOSED:** calls go through. A success resets the count, so only failures *in a row* trip it.
 - **OPEN:** calls return `Service Busy` at once (about 1 ms) without touching the AI. `Retry-After` tells clients when to come back.
 - **HALF_OPEN:** exactly one trial call goes through. Other calls still get the instant fallback until the trial settles.
-- **Late results are ignored.** If a slow call admitted while CLOSED succeeds after the breaker has tripped, it does not close it.
+- **Late results are ignored.** Each call is tied to the breaker state it was admitted in. A slow call that settles after a trip cannot close the breaker early, and cannot count as a failure after it has recovered.
+- **Only AI failures count as "Service Busy".** An AI error or timeout is a 502 fallback. A bug in our own code is a 500 and is logged with its error chain, not passed off as a busy upstream.
 - **One breaker for the whole service**, not per user. It protects the shared upstream dependency.
 
 ## Other security measures
 
-- Strict input validation with Zod: unknown fields rejected, message length capped (`MAX_MESSAGE_LENGTH`, default 4000), body capped at 32 KB, `userId` limited to printable ASCII without whitespace (blocks log injection).
+- Strict input validation with Zod: unknown fields rejected, message length capped (`MAX_MESSAGE_LENGTH`, default 4000), body capped at 32 KB. `userId` is stored and logged in plaintext, so it must be an opaque id: letters, digits and `_ . : -` only (blocks log injection and emails), and it is rejected if the sanitizer finds PII in it (an SSN used as an id).
 - Logs never contain message text, original or redacted. Only ids, counts, outcomes and timings. Errors return generic bodies.
 - `helmet` security headers, `x-powered-by` off.
-- Container: non-root `node` user, read-only root filesystem, all Linux capabilities dropped, `no-new-privileges`, audit volume `chmod 700` and the file `0600`.
+- Container: base image pinned by digest, non-root `node` user, read-only root filesystem, `noexec` tmpfs, memory and process limits, all Linux capabilities dropped, `no-new-privileges`, audit volume `chmod 700` and the file `0600`.
+- Compose publishes the port on `127.0.0.1` only. The demo's mock-control endpoint has no auth, so it must not be reachable from the network. It is off by default outside Compose.
+- Empty config values (`PORT=`) fall back to defaults instead of silently becoming `0`.
 
 ## Configuration
 

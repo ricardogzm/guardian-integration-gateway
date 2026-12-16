@@ -89,6 +89,30 @@ describe('sanitize: mixed and evasive input', () => {
     assert.equal(redact('ssn １２３-４５-６７８９'), 'ssn <REDACTED: SSN>');
   });
 
+  for (const [name, input, expected] of [
+    ['SSN with en dashes', 'ssn 123\u201345\u20136789', 'ssn <REDACTED: SSN>'],
+    ['SSN with zero-width space', 'ssn 123-\u200B45-6789', 'ssn <REDACTED: SSN>'],
+    ['SSN with soft hyphen inside', 'ssn 1234\u00AD56789', 'ssn <REDACTED: SSN>'],
+    ['SSN with slashes', 'ssn 123/45/6789', 'ssn <REDACTED: SSN>'],
+    ['SSN with double spaces', 'ssn 123  45  6789', 'ssn <REDACTED: SSN>'],
+    ['card with em dashes', '4111\u20141111\u20141111\u20141111', '<REDACTED: CREDIT_CARD>'],
+    ['card with minus signs', '4111\u22121111\u22121111\u22121111', '<REDACTED: CREDIT_CARD>'],
+    ['card with spaced dashes', '4111 - 1111 - 1111 - 1111', '<REDACTED: CREDIT_CARD>'],
+    ['card with zero-width spaces', '4111\u200B1111\u200B1111\u200B1111', '<REDACTED: CREDIT_CARD>'],
+    ['card with non-breaking spaces', '4111\u00A01111\u00A01111\u00A01111', '<REDACTED: CREDIT_CARD>'],
+    ['Diners 4-6-4', '3056 930902 5904', '<REDACTED: CREDIT_CARD>'],
+    ['18-digit 4-4-4-4-2, nothing left over', '6011 1111 1111 1111 12', '<REDACTED: CREDIT_CARD>'],
+    ['email with accented local part', 'jos\u00E9@example.com', '<REDACTED: EMAIL>'],
+    ['email with Unicode domain', 'user@m\u00FCnchen.de', '<REDACTED: EMAIL>'],
+    ['email with punycode TLD', 'user@example.xn--p1ai', '<REDACTED: EMAIL>'],
+    ["email with an apostrophe", "o'connor@example.com", '<REDACTED: EMAIL>'],
+    ['email with zero-width space', 'jane@\u200Bexample.com', '<REDACTED: EMAIL>'],
+  ] as const) {
+    test(`evasion: ${name}`, () => {
+      assert.equal(redact(input), expected);
+    });
+  }
+
   test('leaves clean text untouched', () => {
     const text = 'What is the refund policy for order #4521 placed on 2024-03-01?';
     const r = sanitize(text);
@@ -103,6 +127,9 @@ describe('sanitize: mixed and evasive input', () => {
       `a@${'a.'.repeat(25_000)}`,
       '1 '.repeat(25_000),
       '1-'.repeat(25_000),
+      '1 - '.repeat(12_500),
+      `${'a'.repeat(64)}@${`${'1'.repeat(63)}.`.repeat(8)}!`.repeat(10),
+      '\uFDFA'.repeat(4_000), // expands 18x under NFKC
     ];
     for (const input of inputs) {
       const start = performance.now();

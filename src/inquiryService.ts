@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import type { AiOutcome, AuditRecord, JsonFileAuditLog } from './auditLog.ts';
+import { auditAad, type AiOutcome, type AuditRecord, type JsonFileAuditLog } from './auditLog.ts';
 import { CircuitOpenError, type CircuitBreaker } from './circuitBreaker.ts';
 import type { FieldCipher } from './fieldCipher.ts';
 import type { Logger } from './logger.ts';
-import type { AiClient } from './mockAiClient.ts';
+import { AiServiceError, type AiClient } from './mockAiClient.ts';
 import { sanitize, type PiiType } from './sanitizer.ts';
 
 export const FALLBACK_ANSWER = 'Service Busy';
@@ -76,22 +76,29 @@ export class InquiryService {
           answer: FALLBACK_ANSWER,
           retryAfterMs: error.retryAfterMs,
         };
-      } else {
-        logger.warn('ai_call_failed', { requestId, error: errorMessage(error) });
+      } else if (error instanceof AiServiceError) {
+        logger.warn('ai_call_failed', { requestId, error: describeError(error) });
         result = { ...base, outcome: 'upstream_error', answer: FALLBACK_ANSWER };
+      } else {
+        // Not an upstream failure: a bug in our own code. Let it reach the
+        // 500 handler instead of passing it off as "Service Busy".
+        throw error;
       }
     }
 
     // Step 3: audit log.
     const latencyMs = this.#now() - startedAt;
-    const record: AuditRecord = {
+    const bound = {
       id: requestId,
       timestamp: new Date(startedAt).toISOString(),
       userId: input.userId,
-      originalMessage: cipher.encrypt(input.message, requestId),
       redactedMessage: sanitized,
-      redactions,
       aiOutcome: result.outcome satisfies AiOutcome,
+    };
+    const record: AuditRecord = {
+      ...bound,
+      originalMessage: cipher.encrypt(input.message, auditAad(bound)),
+      redactions,
       latencyMs,
     };
     await auditLog.append(record);
@@ -110,6 +117,12 @@ export class InquiryService {
   }
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+/** "message <- cause <- cause", so a timeout's underlying reason is not lost. */
+function describeError(error: unknown): string {
+  const parts: string[] = [];
+  for (let e: unknown = error; e !== undefined && parts.length < 5; e = (e as Error).cause) {
+    parts.push(e instanceof Error ? `${e.name}: ${e.message}` : String(e));
+    if (!(e instanceof Error)) break;
+  }
+  return parts.join(' <- ');
 }

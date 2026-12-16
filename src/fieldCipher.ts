@@ -21,6 +21,21 @@ export interface EncryptedField {
 
 const KEY_BYTES = 32;
 const IV_BYTES = 12;
+const TAG_BYTES = 16;
+
+/**
+ * Strict base64 decode for the key. Buffer.from(s, 'base64') silently skips
+ * junk characters and anything after padding, so a mangled key could still
+ * come out as 32 bytes. Re-encoding must reproduce the input exactly.
+ */
+export function decodeKey(encoded: string): Buffer {
+  const trimmed = encoded.trim();
+  const key = Buffer.from(trimmed, 'base64');
+  if (key.length !== KEY_BYTES || key.toString('base64') !== trimmed) {
+    throw new Error(`Encryption key must be ${KEY_BYTES} bytes, base64-encoded (openssl rand -base64 32)`);
+  }
+  return key;
+}
 
 export class FieldCipher {
   readonly keyId: string;
@@ -36,12 +51,12 @@ export class FieldCipher {
 
   /** Accepts a base64 key, e.g. from `openssl rand -base64 32`. */
   static fromBase64(encoded: string): FieldCipher {
-    return new FieldCipher(Buffer.from(encoded.trim(), 'base64'));
+    return new FieldCipher(decodeKey(encoded));
   }
 
   encrypt(plaintext: string, associatedData: string): EncryptedField {
     const iv = randomBytes(IV_BYTES);
-    const cipher = createCipheriv('aes-256-gcm', this.#key, iv);
+    const cipher = createCipheriv('aes-256-gcm', this.#key, iv, { authTagLength: TAG_BYTES });
     cipher.setAAD(Buffer.from(associatedData, 'utf8'));
     const ciphertext = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
     return {
@@ -56,9 +71,14 @@ export class FieldCipher {
   decrypt(field: EncryptedField, associatedData: string): string {
     if (field.alg !== 'aes-256-gcm') throw new Error(`Unsupported algorithm: ${field.alg}`);
     if (field.keyId !== this.keyId) throw new Error(`Encrypted with a different key (${field.keyId})`);
-    const decipher = createDecipheriv('aes-256-gcm', this.#key, Buffer.from(field.iv, 'base64'));
+    const iv = Buffer.from(field.iv, 'base64');
+    const tag = Buffer.from(field.tag, 'base64');
+    // Without these checks GCM accepts a tag cut down to 4 bytes, which makes forgery feasible.
+    if (iv.length !== IV_BYTES) throw new Error(`IV must be ${IV_BYTES} bytes, got ${iv.length}`);
+    if (tag.length !== TAG_BYTES) throw new Error(`Auth tag must be ${TAG_BYTES} bytes, got ${tag.length}`);
+    const decipher = createDecipheriv('aes-256-gcm', this.#key, iv, { authTagLength: TAG_BYTES });
     decipher.setAAD(Buffer.from(associatedData, 'utf8'));
-    decipher.setAuthTag(Buffer.from(field.tag, 'base64'));
+    decipher.setAuthTag(tag);
     return Buffer.concat([
       decipher.update(Buffer.from(field.ciphertext, 'base64')),
       decipher.final(),

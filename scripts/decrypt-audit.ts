@@ -5,7 +5,7 @@
  *   AUDIT_ENCRYPTION_KEY=... node scripts/decrypt-audit.ts [path/to/audit-log.json]
  */
 import { readFile } from 'node:fs/promises';
-import type { AuditRecord } from '../src/auditLog.ts';
+import { auditAad, type AuditRecord } from '../src/auditLog.ts';
 import { FieldCipher } from '../src/fieldCipher.ts';
 
 const key = process.env.AUDIT_ENCRYPTION_KEY;
@@ -21,9 +21,11 @@ const records = JSON.parse(await readFile(path, 'utf8')) as AuditRecord[];
 for (const record of records) {
   let original: string;
   try {
-    original = cipher.decrypt(record.originalMessage, record.id);
+    original = cipher.decrypt(record.originalMessage, auditAad(record));
   } catch (error) {
-    original = `<cannot decrypt: ${(error as Error).message}>`;
+    // Keep going so every bad record is listed, but exit non-zero at the end.
+    original = `<cannot decrypt (tampered, or a different key): ${(error as Error).message}>`;
+    process.exitCode = 1;
   }
   console.log(
     JSON.stringify(

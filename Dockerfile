@@ -1,13 +1,14 @@
 # syntax=docker/dockerfile:1
 
+# Base image pinned by digest (Node 24.24.0), so a rebuild cannot pull a different image.
 # ---- deps: production dependencies only ----
-FROM node:24-alpine AS deps
+FROM node:24-alpine@sha256:0b019592717d952c939500c73f855a8441f7b6d0b9ad4b4cdcaf086c7de477c4 AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 
 # ---- runtime ----
-FROM node:24-alpine
+FROM node:24-alpine@sha256:0b019592717d952c939500c73f855a8441f7b6d0b9ad4b4cdcaf086c7de477c4
 ENV NODE_ENV=production \
     PORT=3000 \
     AUDIT_LOG_PATH=/app/data/audit-log.json

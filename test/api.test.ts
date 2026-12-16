@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, beforeEach, describe, test } from 'node:test';
 import { createApp } from '../src/app.ts';
-import { JsonFileAuditLog, type AuditRecord } from '../src/auditLog.ts';
+import { auditAad, JsonFileAuditLog, type AuditRecord } from '../src/auditLog.ts';
 import { CircuitBreaker } from '../src/circuitBreaker.ts';
 import { FieldCipher } from '../src/fieldCipher.ts';
 import { InquiryService } from '../src/inquiryService.ts';
@@ -86,7 +86,29 @@ describe('POST /secure-inquiry', () => {
     // The original is encrypted at rest and decrypts back exactly.
     const raw = await readFile(auditPath, 'utf8');
     assert.ok(!raw.includes('jo@ex.com') && !raw.includes('123-45-6789') && !raw.includes('4111'));
-    assert.equal(cipher.decrypt(record.originalMessage, record.id), message);
+    assert.equal(cipher.decrypt(record.originalMessage, auditAad(record)), message);
+  });
+
+  test('editing an audit record breaks decryption (fields are bound as AAD)', async () => {
+    await inquire({ userId: 'user-42', message: 'hello' });
+    const [record] = await readAudit();
+    assert.ok(record);
+    for (const tampered of [
+      { ...record, userId: 'someone-else' },
+      { ...record, redactedMessage: 'edited' },
+      { ...record, aiOutcome: 'circuit_open' as const },
+      { ...record, timestamp: new Date(1).toISOString() },
+    ]) {
+      assert.throws(() => cipher.decrypt(tampered.originalMessage, auditAad(tampered)));
+    }
+  });
+
+  test('a bug in our own code is a 500, not a "Service Busy" fallback', async () => {
+    ai.generate = () => Promise.reject(new TypeError('cannot read properties of undefined'));
+    const { res, body } = await inquire({ userId: 'u', message: 'hi' });
+    assert.equal(res.status, 500);
+    assert.deepEqual(body, { error: 'internal_error' });
+    await assert.rejects(readFile(auditPath), { code: 'ENOENT' });
   });
 
   test('sends only the redacted text to the AI', async () => {
@@ -150,6 +172,9 @@ describe('POST /secure-inquiry', () => {
       ['empty message', { userId: 'u', message: '' }],
       ['non-string message', { userId: 'u', message: 42 }],
       ['userId with newline', { userId: 'u\nfake-log-line', message: 'hi' }],
+      ['userId that is an email', { userId: 'jane@example.com', message: 'hi' }],
+      ['userId that is an SSN', { userId: '123-45-6789', message: 'hi' }],
+      ['message that expands past the limit under NFKC', { userId: 'u', message: '\uFDFA'.repeat(10) }],
       ['message over the limit', { userId: 'u', message: 'x'.repeat(101) }],
       ['unknown field', { userId: 'u', message: 'hi', admin: true }],
       ['array body', [{ userId: 'u', message: 'hi' }]],

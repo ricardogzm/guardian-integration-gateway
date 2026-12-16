@@ -3,7 +3,8 @@ services:
     build: .
     image: guardian-integration-gateway:local
     ports:
-      - "${PORT:-3000}:3000"
+      # Loopback only: the gateway, and the demo-only mock controls, are not reachable from the network.
+      - "127.0.0.1:${PORT:-3000}:3000"
     environment:
       # Required. Put it in .env (see .env.example). Compose refuses to start without it.
       AUDIT_ENCRYPTION_KEY: ${AUDIT_ENCRYPTION_KEY:?Set AUDIT_ENCRYPTION_KEY in .env - generate one with openssl rand -base64 32}
@@ -13,14 +14,17 @@ services:
       AI_TIMEOUT_MS: ${AI_TIMEOUT_MS:-5000}
       CIRCUIT_FAILURE_THRESHOLD: ${CIRCUIT_FAILURE_THRESHOLD:-3}
       CIRCUIT_RESET_TIMEOUT_MS: ${CIRCUIT_RESET_TIMEOUT_MS:-15000}
-      # Demo only: lets scripts/demo.sh flip the mock AI into failure mode.
+      # Demo only: lets scripts/demo.sh flip the mock AI into failure mode. Unauthenticated,
+      # which is why the port above is bound to 127.0.0.1. Set to false outside a local demo.
       ENABLE_MOCK_CONTROLS: ${ENABLE_MOCK_CONTROLS:-true}
     volumes:
       - audit-data:/app/data
     # Hardening: read-only root FS, no Linux capabilities, no privilege escalation.
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    mem_limit: 256m
+    pids_limit: 100
     cap_drop:
       - ALL
     security_opt:

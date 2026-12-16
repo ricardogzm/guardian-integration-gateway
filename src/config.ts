@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { decodeKey } from './fieldCipher.ts';
 import { MOCK_AI_MODES } from './mockAiClient.ts';
 
 const bool = z
@@ -10,9 +11,17 @@ const EnvSchema = z.object({
   AUDIT_LOG_PATH: z.string().min(1).default('./data/audit-log.json'),
   AUDIT_ENCRYPTION_KEY: z
     .string({ error: 'AUDIT_ENCRYPTION_KEY is required. Generate one with: openssl rand -base64 32' })
-    .refine((v) => Buffer.from(v.trim(), 'base64').length === 32, {
-      message: 'AUDIT_ENCRYPTION_KEY must be 32 bytes, base64-encoded (openssl rand -base64 32)',
-    }),
+    .refine(
+      (v) => {
+        try {
+          decodeKey(v);
+          return true;
+        } catch {
+          return false; // Reported as the message below; the key value is never echoed.
+        }
+      },
+      { message: 'AUDIT_ENCRYPTION_KEY must be exactly 32 bytes, canonical base64 (openssl rand -base64 32)' },
+    ),
   MAX_MESSAGE_LENGTH: z.coerce.number().int().positive().default(4000),
 
   AI_TIMEOUT_MS: z.coerce.number().int().positive().default(5000),
@@ -30,7 +39,10 @@ const EnvSchema = z.object({
 export type Config = z.infer<typeof EnvSchema>;
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
-  const result = EnvSchema.safeParse(env);
+  // Treat VAR= (empty) as unset. Otherwise z.coerce.number() turns "" into 0,
+  // and CIRCUIT_RESET_TIMEOUT_MS= would silently disable the cool-down.
+  const present = Object.fromEntries(Object.entries(env).filter(([, v]) => v !== undefined && v !== ''));
+  const result = EnvSchema.safeParse(present);
   if (!result.success) {
     const problems = result.error.issues.map((i) => `  - ${i.path.join('.')}: ${i.message}`);
     throw new Error(`Invalid configuration:\n${problems.join('\n')}`);

@@ -107,6 +107,18 @@ describe('CircuitBreaker', () => {
     assert.equal(breaker.snapshot().state, 'OPEN');
   });
 
+  test('a late failure from before the trip does not count after recovery', async () => {
+    const { breaker, advance } = setup();
+    let fail!: (e: Error) => void;
+    const slow = breaker.execute(() => new Promise<string>((_, r) => (fail = r)));
+    await failTimes(breaker, 3);
+    advance(1000);
+    await breaker.execute(ok); // trial succeeds: CLOSED again
+    fail(new Error('late timeout'));
+    await assert.rejects(slow, /late timeout/);
+    assert.deepEqual(breaker.snapshot(), { state: 'CLOSED', consecutiveFailures: 0, retryAfterMs: 0 });
+  });
+
   test('rejects a bad threshold', () => {
     assert.throws(() => new CircuitBreaker({ failureThreshold: 0, resetTimeoutMs: 1 }), RangeError);
   });

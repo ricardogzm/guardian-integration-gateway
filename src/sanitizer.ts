@@ -12,8 +12,8 @@
  *   passes left, so a card number is never half-matched as an SSN.
  * - Every quantifier is bounded and digit runs are anchored with lookarounds,
  *   so matching stays linear on hostile input (no ReDoS).
- * - Input is NFKC-normalized first, so full-width digits ("１２３") and other
- *   compatibility characters cannot slip past the ASCII patterns.
+ * - Input is normalized first (see `normalizeForMatching`), so Unicode
+ *   look-alikes and invisible characters cannot split or disguise PII.
  */
 
 export type PiiType = 'EMAIL' | 'CREDIT_CARD' | 'SSN';
@@ -28,27 +28,37 @@ interface Rule {
   pattern: RegExp;
 }
 
-// Local part max 64 chars, domain max 253 (RFC 5321). Bounded on purpose.
-const EMAIL = /[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,8}[A-Za-z]{2,63}/g;
+// Invisible format characters: zero-width space/joiners, soft hyphen, BOM, bidi marks.
+// "123-​45-6789" must not dodge the SSN pattern.
+const INVISIBLE = /\p{Cf}/gu;
+// Every Unicode dash (en, em, non-breaking hyphen...) plus the minus sign becomes "-".
+const DASHES = /[\p{Pd}−]/gu;
 
-// Card numbers, written as:
-//   - a solid run of 13-19 digits
-//   - 4-4-4-4 (16) or 4-4-4-4-3 (19) groups
-//   - Amex 4-6-5 (15) groups
-// Group separators can be a space, dash or dot, and may be mixed
-// ("4111 1111-1111.1111"). Mixing is sloppy, not safe, so it still counts.
-const SEP = '[ .-]';
-const CREDIT_CARD = new RegExp(
-  [
-    String.raw`(?<!\d)\d{13,19}(?!\d)`,
-    String.raw`(?<!\d)\d{4}${SEP}\d{4}${SEP}\d{4}${SEP}\d{4}(?:${SEP}\d{3})?(?!\d)`,
-    String.raw`(?<!\d)\d{4}${SEP}\d{6}${SEP}\d{5}(?!\d)`,
-  ].join('|'),
-  'g',
-);
+/**
+ * NFKC (full-width "１２３" -> "123", NBSP -> space), then drop invisible
+ * characters and fold dashes. The output is what gets matched and what the
+ * AI sees. Side effect: emoji built with zero-width joiners split into their parts.
+ */
+export function normalizeForMatching(input: string): string {
+  return input.normalize('NFKC').replace(INVISIBLE, '').replace(DASHES, '-');
+}
 
-// SSNs: 123-45-6789 (or with spaces/dots), or any standalone run of exactly 9 digits.
-const SSN = new RegExp(String.raw`(?<!\d)(?:\d{3}${SEP}\d{2}${SEP}\d{4}|\d{9})(?!\d)`, 'g');
+// Unicode letters and digits allowed, so "josé@example.com" and "user@münchen.de"
+// are caught. Punycode TLDs ("xn--p1ai") too. Lengths bounded per RFC 5321.
+const EMAIL =
+  /[\p{L}\p{N}._%+'-]{1,64}@(?:[\p{L}\p{N}-]{1,63}\.){1,8}(?:xn--[A-Za-z0-9-]{1,59}|\p{L}{2,63})/gu;
+
+// Separator between digit groups: up to two spaces, or one of . / - with an
+// optional space on each side ("4111 - 1111"). Mixing is allowed.
+const SEP = String.raw`(?:\s?[./-]\s?|\s{1,2})`;
+
+// Any 13-19 digits in a row, with or without separators between them. This
+// covers every card layout (Visa 4-4-4-4, Amex 4-6-5, Diners 4-6-4, 19-digit
+// 4-4-4-4-3, ...) without listing them, so none can be missed or half-redacted.
+const CREDIT_CARD = new RegExp(String.raw`(?<!\d)\d(?:${SEP}?\d){12,18}(?!\d)`, 'gu');
+
+// SSNs: 123-45-6789 (any separator above), or any standalone run of exactly 9 digits.
+const SSN = new RegExp(String.raw`(?<!\d)(?:\d{3}${SEP}\d{2}${SEP}\d{4}|\d{9})(?!\d)`, 'gu');
 
 const RULES: readonly Rule[] = [
   { type: 'EMAIL', pattern: EMAIL },
@@ -59,7 +69,7 @@ const RULES: readonly Rule[] = [
 export function sanitize(input: string): SanitizeResult {
   const redactions: Record<PiiType, number> = { EMAIL: 0, CREDIT_CARD: 0, SSN: 0 };
 
-  let sanitized = input.normalize('NFKC');
+  let sanitized = normalizeForMatching(input);
   for (const { type, pattern } of RULES) {
     sanitized = sanitized.replace(pattern, () => {
       redactions[type] += 1;
